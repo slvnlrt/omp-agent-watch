@@ -1,0 +1,64 @@
+{
+  "name": "omp-agent-watch",
+  "version": "0.1.0",
+  "description": "Oh My Pi plugin that tells the main agent when a subagent's context passes a threshold or when a live subagent has been idle too long.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/slvnlrt/omp-agent-watch.git"
+  },
+  "bugs": {
+    "url": "https://github.com/slvnlrt/omp-agent-watch/issues"
+  },
+  "homepage": "https://github.com/slvnlrt/omp-agent-watch#readme",
+  "keywords": [
+    "omp-plugin",
+    "omp-extension",
+    "oh-my-pi",
+    "subagents",
+    "context-window",
+    "prompt-cache",
+    "agent-workflow"
+  ],
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "pack:preview": "npm pack --dry-run"
+  },
+  "engines": {
+    "node": ">=23.6"
+  },
+  "omp": {
+    "extensions": [
+      "./src/index.ts"
+    ],
+    "settings": {
+      "contextThresholdTokens": {
+        "type": "number",
+        "description": "Notify the main agent once per subagent when its context (input + cache read + cache write of its latest request) reaches this many tokens. 0 disables.",
+        "default": 500000,
+        "min": 0,
+        "step": 10000,
+        "env": "OMP_AGENT_WATCH_CONTEXT_TOKENS"
+      },
+      "idleMinutes": {
+        "type": "number",
+        "description": "Notify the main agent once per idle spell when a running subagent has made no model request for this many minutes. 0 disables.",
+        "default": 50,
+        "min": 0,
+        "step": 5,
+        "env": "OMP_AGENT_WATCH_IDLE_MINUTES"
+      }
+    }
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "typescript": "7.0.2"
+  }
+}
