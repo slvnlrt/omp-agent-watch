@@ -1,6 +1,7 @@
 /**
  * omp-agent-watch core: tells the main agent when a subagent's context passes a
- * threshold, or when a live subagent has made no model request for too long.
+ * threshold, or when a live subagent has made no model request for too long and nothing
+ * (a live child, an owned job, or the prompt-cache warmer) is keeping it alive.
  *
  * This module has no runtime import from the host so it can be unit-tested with
  * plain fakes; `index.ts` wires it to Oh My Pi's agent registry and plugin settings.
@@ -48,6 +49,10 @@ export interface SessionLike {
 	readonly messages?: readonly MessageLike[];
 	readonly runStartedAt?: number;
 	readonly model?: { provider?: string; id?: string };
+	/** The run has a live child, owned job, queued delivery or running tool: it will resume without outside help. */
+	readonly hasPendingWake?: boolean;
+	/** In-process sessions only (worker-thread mirrors do not expose it). */
+	readonly cacheWarmingStatus?: { readonly state?: string; readonly reason?: string };
 }
 
 export interface AgentRefLike {
@@ -163,6 +168,37 @@ export interface AgentSnapshot {
 	/** input + cacheRead + cacheWrite of the latest request that reported usage. */
 	contextTokens?: number;
 	model?: string;
+	/** The run is paused on a live child or job and its prompt-cache warmer is (or may be) refreshing: not idle. */
+	warmed: boolean;
+	/** Why warming is known to have stopped although the run is paused on live work. */
+	warmingStopped?: string;
+}
+
+/** Reasons for which a warmer that is not scheduled is still protecting the cache (it bridges the wait by compaction). */
+const PROTECTIVE_STOP_REASONS: Record<string, true> = { "bridge compaction in progress": true, "bridged by compaction": true };
+
+function readFlag(session: SessionLike, name: "hasPendingWake"): boolean | undefined {
+	try {
+		const value = session[name];
+		return typeof value === "boolean" ? value : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function readStatus(session: SessionLike): { state?: string; reason?: string } | undefined {
+	try {
+		return session.cacheWarmingStatus ?? undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Why the warmer is known not to be protecting the cache, or undefined when it is (or its state is unknown). */
+function stoppedReason(status: { state?: string; reason?: string }): string | undefined {
+	if (status.state !== "inactive") return undefined;
+	const reason = status.reason ?? "unknown reason";
+	return PROTECTIVE_STOP_REASONS[reason] === true ? undefined : reason;
 }
 
 export function snapshotOf(ref: AgentRefLike, running: boolean): AgentSnapshot | undefined {
@@ -187,6 +223,9 @@ export function snapshotOf(ref: AgentRefLike, running: boolean): AgentSnapshot |
 		}
 	}
 	if (!model && session.model?.provider && session.model.id) model = `${session.model.provider}/${session.model.id}`;
+	const wakePending = readFlag(session, "hasPendingWake") === true;
+	const status = readStatus(session);
+	const warmingStopped = wakePending && status ? stoppedReason(status) : undefined;
 	const lastRequestAt = Math.max(lastAssistantAt ?? 0, session.runStartedAt ?? 0) || ref.createdAt;
 	const dot = ref.id.lastIndexOf(".");
 	return {
@@ -198,6 +237,8 @@ export function snapshotOf(ref: AgentRefLike, running: boolean): AgentSnapshot |
 		lastRequestAt,
 		contextTokens,
 		model,
+		warmed: wakePending && warmingStopped === undefined,
+		warmingStopped,
 	};
 }
 
@@ -231,7 +272,7 @@ export function evaluate(
 			const key = `context|${agent.key}`;
 			if (!seen.has(key)) alerts.push({ kind: "context", key, agent, at: now });
 		}
-		if (idleMs > 0 && agent.running && !agent.requesting && now - agent.lastRequestAt >= idleMs) {
+		if (idleMs > 0 && agent.running && !agent.requesting && !agent.warmed && now - agent.lastRequestAt >= idleMs) {
 			const key = `idle|${agent.key}|${agent.lastRequestAt}`;
 			if (!seen.has(key)) alerts.push({ kind: "idle", key, agent, at: now, idleMs: now - agent.lastRequestAt });
 		}
@@ -267,7 +308,8 @@ export function formatAlerts(alerts: readonly Alert[], config: WatchConfig): str
 		if (alert.kind === "context") {
 			return `- Context: ${who} is at ${ctx}, past the ${formatTokens(config.contextThresholdTokens)} threshold; model ${a.model ?? "unknown"}; seen ${formatTime(alert.at)}.`;
 		}
-		return `- Idle: ${who} has made no model request for ${Math.floor(alert.idleMs / 60_000)} min (last request ${formatTime(a.lastRequestAt)}; threshold ${config.idleMinutes} min) and is still running; context ${ctx}; model ${a.model ?? "unknown"}.`;
+		const stopped = a.warmingStopped ? `; its cache warmer has stopped (${a.warmingStopped})` : "";
+		return `- Idle: ${who} has made no model request for ${Math.floor(alert.idleMs / 60_000)} min (last request ${formatTime(a.lastRequestAt)}; threshold ${config.idleMinutes} min) and is still running${stopped}; context ${ctx}; model ${a.model ?? "unknown"}.`;
 	});
 	return [`[agent-watch] ${alerts.length === 1 ? "1 subagent alert" : `${alerts.length} subagent alerts`}:`, ...lines].join("\n");
 }

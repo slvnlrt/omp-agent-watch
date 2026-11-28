@@ -8,6 +8,7 @@ import {
 	CUSTOM_TYPE,
 	DEFAULT_CONFIG,
 	evaluate,
+	formatAlerts,
 	formatTokens,
 	type MessageLike,
 	type RegistryLike,
@@ -32,15 +33,27 @@ function assistant(timestamp: number, context: number, model = "claude-opus-5-5"
 	};
 }
 
-function ref(id: string, messages: MessageLike[], extra: Partial<AgentRefLike> & { runStartedAt?: number; streaming?: boolean } = {}): AgentRefLike {
-	const { runStartedAt, streaming, ...rest } = extra;
+type RefExtra = Partial<AgentRefLike> & {
+	runStartedAt?: number;
+	streaming?: boolean;
+	hasPendingWake?: boolean;
+	cacheWarmingStatus?: { state?: string; reason?: string };
+};
+
+function ref(id: string, messages: MessageLike[], extra: RefExtra = {}): AgentRefLike {
+	const { runStartedAt, streaming, hasPendingWake, cacheWarmingStatus, ...rest } = extra;
 	return {
 		id,
 		kind: "sub",
 		status: "running",
 		sessionFile: `/sessions/main/${id.replaceAll(".", "/")}.jsonl`,
 		createdAt: T0 - 120 * MIN,
-		session: { agent: { state: { messages, streamMessage: streaming ? {} : null } }, runStartedAt: runStartedAt ?? T0 - 100 * MIN },
+		session: {
+			agent: { state: { messages, streamMessage: streaming ? {} : null } },
+			runStartedAt: runStartedAt ?? T0 - 100 * MIN,
+			...(hasPendingWake === undefined ? {} : { hasPendingWake }),
+			...(cacheWarmingStatus === undefined ? {} : { cacheWarmingStatus }),
+		},
 		...rest,
 	};
 }
@@ -148,6 +161,35 @@ describe("evaluate", () => {
 	it("honours disabled thresholds", () => {
 		const snaps = collectSnapshots(registryOf([ref("X", [assistant(T0 - 90 * MIN, 900_000)])]));
 		assert.deepEqual(evaluate(snaps, T0, { contextThresholdTokens: 0, idleMinutes: 0 }, new Set()), []);
+	});
+
+	it("does not call a run paused on live children or jobs idle (its cache warmer refreshes it)", () => {
+		const old = [assistant(T0 - 111 * MIN, 150_000)];
+		const snaps = collectSnapshots(
+			registryOf([
+				ref("PausedMirror", old, { hasPendingWake: true }),
+				ref("PausedScheduled", old, { hasPendingWake: true, cacheWarmingStatus: { state: "scheduled" } }),
+				ref("PausedRefreshing", old, { hasPendingWake: true, cacheWarmingStatus: { state: "refreshing" } }),
+				ref("PausedBridging", old, { hasPendingWake: true, cacheWarmingStatus: { state: "inactive", reason: "bridge compaction in progress" } }),
+			]),
+		);
+		assert.deepEqual(snaps.map(s => s.warmed), [true, true, true, true]);
+		assert.deepEqual(evaluate(snaps, T0, config, new Set()), []);
+	});
+
+	it("still alerts on a run with no live child or job, and on a paused run whose warmer has stopped", () => {
+		const old = [assistant(T0 - 111 * MIN, 150_000)];
+		const snaps = collectSnapshots(
+			registryOf([
+				ref("NothingLive", old, { hasPendingWake: false }),
+				ref("UnknownHost", old),
+				ref("WarmerMissed", old, { hasPendingWake: true, cacheWarmingStatus: { state: "inactive", reason: "refresh missed the cache" } }),
+			]),
+		);
+		const alerts = evaluate(snaps, T0, config, new Set());
+		assert.deepEqual(alerts.map(a => a.agent.id), ["NothingLive", "UnknownHost", "WarmerMissed"]);
+		assert.match(formatAlerts(alerts, config), /`WarmerMissed` .* and is still running; its cache warmer has stopped \(refresh missed the cache\);/);
+		assert.doesNotMatch(formatAlerts(alerts.slice(0, 1), config), /warmer/);
 	});
 });
 

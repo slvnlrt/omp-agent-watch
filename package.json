@@ -1,6 +1,6 @@
 {
   "name": "omp-agent-watch",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Oh My Pi plugin that tells the main agent when a subagent's context passes a threshold or when a live subagent has been idle too long.",
   "type": "module",
   "license": "MIT",
