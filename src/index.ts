@@ -3,11 +3,18 @@
  *
  * Runs only in the main session. Every check reads the process-global agent
  * registry, which lists every subagent at any depth (worker-thread subagents
- * through their main-thread mirrors), and sends one batched notification to
- * the main agent when something crosses a threshold.
+ * through their main-thread mirrors), follows each subagent's compaction events,
+ * and sends one batched notification to the main agent when something needs attention.
  */
+import { appendFile, mkdir } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent";
 import { createAgentWatch, PLUGIN_NAME, type RegistryLike, type WatchApi } from "./watch.ts";
+
+/** `<omp config dir>/plugins/data/omp-agent-watch`: the plugin's data directory (`~/.omp` unless PI_CONFIG_DIR says otherwise). */
+const dataDir = join(resolve(homedir(), process.env.PI_CONFIG_DIR || ".omp"), "plugins", "data", PLUGIN_NAME);
+const shakeLogPath = join(dataDir, "shakes.jsonl");
 
 export default function agentWatch(pi: WatchApi): void {
 	createAgentWatch(pi, {
@@ -19,5 +26,10 @@ export default function agentWatch(pi: WatchApi): void {
 			return plugins.getPluginSettings(PLUGIN_NAME, cwd);
 		},
 		env: process.env,
+		shakeLogPath,
+		logShake: async record => {
+			await mkdir(dataDir, { recursive: true });
+			await appendFile(shakeLogPath, `${JSON.stringify(record)}\n`);
+		},
 	});
 }

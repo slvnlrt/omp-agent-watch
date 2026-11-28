@@ -1,7 +1,7 @@
 {
   "name": "omp-agent-watch",
-  "version": "0.1.1",
-  "description": "Oh My Pi plugin that tells the main agent when a subagent's context passes a threshold or when a live subagent has been idle too long.",
+  "version": "0.2.0",
+  "description": "Oh My Pi plugin that tells the main agent when a subagent needs a handover (context still large after a shake, summary compaction, hard ceiling) or has been idle too long, and logs every automatic shake.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -19,7 +19,9 @@
     "subagents",
     "context-window",
     "prompt-cache",
-    "agent-workflow"
+    "agent-workflow",
+    "compaction",
+    "shake"
   ],
   "files": [
     "src",
@@ -39,13 +41,21 @@
       "./src/index.ts"
     ],
     "settings": {
-      "contextThresholdTokens": {
+      "handoverAfterShakeTokens": {
         "type": "number",
-        "description": "Notify the main agent once per subagent when its context (input + cache read + cache write of its latest request) reaches this many tokens. 0 disables.",
-        "default": 500000,
+        "description": "Notify the main agent when a subagent's context (input + cache read + cache write of its next request) is still above this many tokens after an automatic shake. 0 disables.",
+        "default": 280000,
         "min": 0,
         "step": 10000,
-        "env": "OMP_AGENT_WATCH_CONTEXT_TOKENS"
+        "env": "OMP_AGENT_WATCH_HANDOVER_AFTER_SHAKE_TOKENS"
+      },
+      "ceilingTokens": {
+        "type": "number",
+        "description": "Notify the main agent once per subagent when its context is above this many tokens, by any route (backstop). 0 disables.",
+        "default": 420000,
+        "min": 0,
+        "step": 10000,
+        "env": "OMP_AGENT_WATCH_CEILING_TOKENS"
       },
       "idleMinutes": {
         "type": "number",
