@@ -1,7 +1,7 @@
 {
   "name": "omp-agent-watch",
   "version": "0.2.0",
-  "description": "Oh My Pi plugin that tells the main agent when a subagent needs a handover (context still large after a shake, summary compaction, hard ceiling) or has been idle too long, and logs every automatic shake.",
+  "description": "Oh My Pi plugin for subagent progress reports, project checks, compaction and subtree stall alerts, and automatic shake logging.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -25,6 +25,8 @@
   ],
   "files": [
     "src",
+    "docs/periodic-watch.md",
+    "docs/cache-warm-feasibility.md",
     "README.md",
     "LICENSE"
   ],
@@ -59,11 +61,29 @@
       },
       "idleMinutes": {
         "type": "number",
-        "description": "Notify the main agent once per idle spell when a running subagent has made no model request for this many minutes. 0 disables.",
+        "description": "Notify the main agent when an open subagent's whole subtree is inactive and no verified live job can wake it. 0 disables.",
         "default": 50,
         "min": 0,
         "step": 5,
         "env": "OMP_AGENT_WATCH_IDLE_MINUTES"
+      },
+      "reportMinutes": {
+        "type": "number",
+        "description": "Minutes between periodic subagent and project checks. Unchanged clear checks do not wake the main agent. 0 disables periodic reports and the hook.",
+        "default": 50,
+        "min": 0,
+        "step": 5,
+        "env": "OMP_AGENT_WATCH_REPORT_MINUTES"
+      },
+      "reportHook": {
+        "type": "string",
+        "description": "Absolute path of an operator-trusted executable. User plugin configuration only; project overrides are ignored.",
+        "default": ""
+      },
+      "reportHookCwd": {
+        "type": "string",
+        "description": "Exact absolute main-session working directory authorized to run reportHook. User plugin configuration only.",
+        "default": ""
       }
     }
   },

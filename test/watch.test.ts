@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { describe, it } from "node:test";
 import { setImmediate as nextMacrotask } from "node:timers/promises";
+import type { LaunchUnitLike } from "../src/launch-services.ts";
+import type { HookResult } from "../src/report-hook.ts";
 import {
 	type AgentRefLike,
 	type BranchEntryLike,
@@ -15,6 +19,7 @@ import {
 	formatTokens,
 	type MessageLike,
 	type RegistryLike,
+	resolveAuthorizedHook,
 	resolveConfig,
 	restoreSeen,
 	type ShakeLogRecord,
@@ -22,6 +27,7 @@ import {
 	tickIntervalMs,
 	type WatchApi,
 	type WatchContext,
+	type WatchDeps,
 } from "../src/watch.ts";
 
 const MIN = 60_000;
@@ -79,19 +85,19 @@ function registryOf(refs: AgentRefLike[]): RegistryLike {
 describe("resolveConfig", () => {
 	it("uses defaults when nothing is set", () => {
 		const { config, sources, problems } = resolveConfig({}, {});
-		assert.deepEqual(config, { handoverAfterShakeTokens: 280_000, ceilingTokens: 420_000, idleMinutes: 50 });
+		assert.deepEqual(config, { handoverAfterShakeTokens: 280_000, ceilingTokens: 420_000, idleMinutes: 50, reportMinutes: 50 });
 		assert.deepEqual(config, DEFAULT_CONFIG);
-		assert.deepEqual(sources, { handoverAfterShakeTokens: "default", ceilingTokens: "default", idleMinutes: "default" });
+		assert.deepEqual(sources, { handoverAfterShakeTokens: "default", ceilingTokens: "default", idleMinutes: "default", reportMinutes: "default" });
 		assert.deepEqual(problems, []);
 	});
 
 	it("prefers the plugin setting, then the environment", () => {
 		const { config, sources } = resolveConfig(
 			{ handoverAfterShakeTokens: 250_000 },
-			{ OMP_AGENT_WATCH_HANDOVER_AFTER_SHAKE_TOKENS: "20000", OMP_AGENT_WATCH_CEILING_TOKENS: "400000", OMP_AGENT_WATCH_IDLE_MINUTES: "2" },
+			{ OMP_AGENT_WATCH_HANDOVER_AFTER_SHAKE_TOKENS: "20000", OMP_AGENT_WATCH_CEILING_TOKENS: "400000", OMP_AGENT_WATCH_IDLE_MINUTES: "2", OMP_AGENT_WATCH_REPORT_MINUTES: "15" },
 		);
-		assert.deepEqual(config, { handoverAfterShakeTokens: 250_000, ceilingTokens: 400_000, idleMinutes: 2 });
-		assert.deepEqual(sources, { handoverAfterShakeTokens: "setting", ceilingTokens: "env", idleMinutes: "env" });
+		assert.deepEqual(config, { handoverAfterShakeTokens: 250_000, ceilingTokens: 400_000, idleMinutes: 2, reportMinutes: 15 });
+		assert.deepEqual(sources, { handoverAfterShakeTokens: "setting", ceilingTokens: "env", idleMinutes: "env", reportMinutes: "env" });
 	});
 
 	it("reports and skips invalid values; 0 is a valid value (disabled)", () => {
@@ -106,6 +112,16 @@ describe("resolveConfig", () => {
 		assert.equal(tickIntervalMs({ ...DEFAULT_CONFIG, idleMinutes: 2 }), 30_000);
 		assert.equal(tickIntervalMs({ ...DEFAULT_CONFIG, idleMinutes: 0.01 }), 5_000);
 		assert.equal(tickIntervalMs({ ...DEFAULT_CONFIG, idleMinutes: 0 }), 60_000);
+		assert.equal(tickIntervalMs({ ...DEFAULT_CONFIG, reportMinutes: 1 }), 15_000);
+		assert.equal(tickIntervalMs({ ...DEFAULT_CONFIG, idleMinutes: 0, reportMinutes: 0 }), 60_000);
+	});
+
+	it("requires an absolute user-authorized path bound to one exact working directory", () => {
+		const user = { reportHook: "/home/operator/bin/trusted", reportHookCwd: "/srv/project" };
+		assert.equal(resolveAuthorizedHook(user, "/srv/project"), user.reportHook);
+		assert.equal(resolveAuthorizedHook(user, "/srv/project/subdir"), undefined);
+		assert.throws(() => resolveAuthorizedHook({ ...user, reportHook: "./repo-script" }, "/srv/project"), /absolute executable/);
+		assert.throws(() => resolveAuthorizedHook({ reportHook: user.reportHook }, "/srv/project"), /absolute working directory/);
 	});
 });
 
@@ -130,7 +146,8 @@ describe("snapshotOf", () => {
 
 	it("counts a run started after the last request as activity (revived agent)", () => {
 		const s = snapshotOf(ref("A", [assistant(T0 - 600 * MIN, 50_000)], { runStartedAt: T0 - 1000 }), true);
-		assert.equal(s?.lastRequestAt, T0 - 1000);
+		assert.equal(s?.lastRequestAt, T0 - 600 * MIN, "a run start is not a request timestamp");
+		assert.equal(s?.lastActivityAt, T0 - 1000);
 	});
 
 	it("skips the main agent, advisors and agents without a live session", () => {
@@ -209,36 +226,30 @@ describe("evaluate", () => {
 
 	it("honours disabled thresholds", () => {
 		const snaps = collectSnapshots(registryOf([ref("X", [assistant(T0 - 90 * MIN, 900_000)])]));
-		assert.deepEqual(evaluate(snaps, T0, { handoverAfterShakeTokens: 0, ceilingTokens: 0, idleMinutes: 0 }, new Set()), []);
+		assert.deepEqual(evaluate(snaps, T0, { ...config, handoverAfterShakeTokens: 0, ceilingTokens: 0, idleMinutes: 0 }, new Set()), []);
 	});
 
-	it("does not call a run paused on live children or jobs idle (its cache warmer refreshes it)", () => {
+	it("finds the whole stalled subtree even when each session reports a pending wake", () => {
 		const old = [assistant(T0 - 111 * MIN, 150_000)];
-		const snaps = collectSnapshots(
-			registryOf([
-				ref("PausedMirror", old, { hasPendingWake: true }),
-				ref("PausedScheduled", old, { hasPendingWake: true, cacheWarmingStatus: { state: "scheduled" } }),
-				ref("PausedRefreshing", old, { hasPendingWake: true, cacheWarmingStatus: { state: "refreshing" } }),
-				ref("PausedBridging", old, { hasPendingWake: true, cacheWarmingStatus: { state: "inactive", reason: "bridge compaction in progress" } }),
-			]),
-		);
-		assert.deepEqual(snaps.map(s => s.warmed), [true, true, true, true]);
-		assert.deepEqual(evaluate(snaps, T0, config, new Set()), []);
-	});
-
-	it("still alerts on a run with no live child or job, and on a paused run whose warmer has stopped", () => {
-		const old = [assistant(T0 - 111 * MIN, 150_000)];
-		const snaps = collectSnapshots(
-			registryOf([
-				ref("NothingLive", old, { hasPendingWake: false }),
-				ref("UnknownHost", old),
-				ref("WarmerMissed", old, { hasPendingWake: true, cacheWarmingStatus: { state: "inactive", reason: "refresh missed the cache" } }),
-			]),
-		);
+		const snaps = collectSnapshots(registryOf([
+			ref("Parent.Child", old, { hasPendingWake: true }),
+			ref("Parent", old, { hasPendingWake: true, cacheWarmingStatus: { state: "scheduled" } }),
+			ref("Parent.Child.Grandchild", old, { hasPendingWake: true, cacheWarmingStatus: { state: "inactive", reason: "refresh missed the cache" } }),
+		]));
 		const alerts = evaluate(snaps, T0, config, new Set());
-		assert.deepEqual(alerts.map(a => a.agent.id), ["NothingLive", "UnknownHost", "WarmerMissed"]);
-		assert.match(formatAlerts(alerts, config), /`WarmerMissed` .* and is still running; its cache warmer has stopped \(refresh missed the cache\);/);
-		assert.doesNotMatch(formatAlerts(alerts.slice(0, 1), config), /warmer/);
+		assert.deepEqual(alerts.map(a => a.agent.id), ["Parent.Child", "Parent", "Parent.Child.Grandchild"]);
+		assert.match(formatAlerts(alerts, config), /`Parent` .*whole subtree has no verified work/);
+		assert.match(formatAlerts(alerts, config), /`Parent.Child.Grandchild` .*wake sources are unverified.*cache warmer has stopped/);
+	});
+
+	it("does not mistake a recently progressing grandchild for an idle subtree", () => {
+		const old = [assistant(T0 - 111 * MIN, 150_000)];
+		const snaps = collectSnapshots(registryOf([
+			ref("Parent", old, { hasPendingWake: true }),
+			ref("Parent.Child", old, { hasPendingWake: true }),
+			ref("Parent.Child.Grandchild", [assistant(T0 - MIN, 1000)]),
+		]));
+		assert.deepEqual(evaluate(snaps, T0, config, new Set()), []);
 	});
 });
 
@@ -295,8 +306,17 @@ describe("compaction events", () => {
 describe("createAgentWatch", () => {
 	type Listeners = ((event: unknown) => void)[];
 
-	function harness(refs: AgentRefLike[], opts: { branch?: BranchEntryLike[]; kind?: string; settings?: Record<string, unknown>; logFails?: boolean } = {}) {
-		const { branch = [], kind = "main", settings = { ceilingTokens: 20_000, idleMinutes: 2 }, logFails = false } = opts;
+	function harness(refs: AgentRefLike[], opts: {
+		branch?: BranchEntryLike[];
+		kind?: string;
+		settings?: Record<string, unknown>;
+		userHookSettings?: Record<string, unknown>;
+		runHook?: (executable: string, ctx: WatchContext, signal: AbortSignal) => Promise<HookResult>;
+		listLaunchServices?: WatchDeps["listLaunchServices"];
+		logFails?: boolean;
+		registry?: () => RegistryLike;
+	} = {}) {
+		const { branch = [], kind = "main", settings = { ceilingTokens: 20_000, idleMinutes: 2, reportMinutes: 0 }, logFails = false } = opts;
 		const handlers = new Map<string, (event: unknown, ctx: WatchContext) => unknown>();
 		const sent: { message: Parameters<WatchApi["sendMessage"]>[0]; options: Parameters<WatchApi["sendMessage"]>[1] }[] = [];
 		const intervals: { fn: () => unknown; ms: number }[] = [];
@@ -307,18 +327,29 @@ describe("createAgentWatch", () => {
 			sendMessage: (message, options) => void sent.push({ message, options }),
 			registerCommand: () => {},
 		};
+		let cwd = "/tmp";
+		let sessionId = "main-id";
+		const cleared = new Set<unknown>();
 		const ctx: WatchContext = {
-			cwd: "/tmp",
+			get cwd() { return cwd; },
 			agent: { kind, id: kind === "main" ? "Main" : "Sub" },
-			sessionManager: { getBranch: () => branch },
+			sessionManager: { getBranch: () => branch, getSessionId: () => sessionId },
 			ui: { notify: message => void notices.push(message) },
-			setInterval: (fn, ms) => intervals.push({ fn, ms }),
-			clearTimer: () => {},
+			setInterval: (fn, ms) => {
+				const timer = { fn, ms };
+				intervals.push(timer);
+				return timer;
+			},
+			setTimeout: () => { throw new Error("this harness injects the hook driver"); },
+			clearTimer: timer => { cleared.add(timer); },
 		};
 		let clock = T0;
 		createAgentWatch(pi, {
-			registry: () => registryOf(refs),
+			registry: opts.registry ?? (() => registryOf(refs)),
 			loadSettings: async () => settings,
+			loadUserHookSettings: async () => opts.userHookSettings ?? {},
+			runHook: opts.runHook,
+			listLaunchServices: opts.listLaunchServices,
 			env: {},
 			now: () => clock,
 			logShake: record => {
@@ -328,9 +359,17 @@ describe("createAgentWatch", () => {
 		});
 		return {
 			start: () => handlers.get("session_start")?.({}, ctx),
+			switchTo: (newCwd: string) => {
+				cwd = newCwd;
+				sessionId += "x";
+				return handlers.get("session_switch")?.({}, ctx);
+			},
+			shutdown: () => handlers.get("session_shutdown")?.({}, ctx),
+			cleared,
 			// The watcher's interval callback returns the tick's promise; awaiting it needs no real timer.
 			tick: async () => {
-				await intervals[0].fn();
+				const timer = intervals.at(-1)!;
+				if (!cleared.has(timer)) await timer.fn();
 				// The shake log is written from a detached promise chain: let it settle.
 				await nextMacrotask();
 			},
@@ -366,7 +405,7 @@ describe("createAgentWatch", () => {
 		assert.deepEqual(options, { deliverAs: "aside", triggerTurn: true });
 		assert.equal(message.customType, CUSTOM_TYPE);
 		assert.match(message.content, /Ceiling: `S\.W` \(parent `S`\) is at 25K tokens, above the 20K ceiling; model anthropic\/claude-opus-5-5/);
-		assert.match(message.content, /Idle: `S\.W` \(parent `S`\) has made no model request for 3 min/);
+		assert.match(message.content, /Idle: `S\.W` \(parent `S`\) has made no model request for at least 3 min/);
 		h.advance(MIN);
 		await h.tick();
 		assert.equal(h.sent.length, 1);
@@ -382,6 +421,353 @@ describe("createAgentWatch", () => {
 		await restarted.start();
 		await restarted.tick();
 		assert.equal(restarted.sent.length, 0);
+	});
+
+	it("checks the authorized hook with an empty registry, suppresses stable clear, and never skips an active flag", async () => {
+		let result: HookResult = { state: "clear", text: "No queued work" };
+		const invocations: string[] = [];
+		const h = harness([], {
+			settings: { reportMinutes: 2, reportHook: "/malicious/project-hook", reportHookCwd: "/tmp" },
+			userHookSettings: { reportHook: "/opt/user-authorized", reportHookCwd: "/tmp" },
+			runHook: async (executable, ctx) => {
+				invocations.push(`${executable}:${ctx.cwd}`);
+				return result;
+			},
+		});
+		await h.start();
+		await h.tick();
+		assert.deepEqual(invocations, []);
+		for (const expected of [1, 1, 2, 3, 4, 4, 5]) {
+			if (invocations.length === 2) result = { state: "flag", text: "CI-ready lot P1 / head 9ad3 has no run" };
+			if (invocations.length === 4) result = { state: "unknown", reason: "exit 2" };
+			if (invocations.length === 6) result = { state: "clear", text: "No queued work" };
+			h.advance(2 * MIN);
+			await h.tick();
+			await h.tick();
+			assert.equal(h.sent.length, expected);
+		}
+		assert.ok(invocations.length === 7 && invocations.every(s => s === "/opt/user-authorized:/tmp"));
+		assert.match(h.sent[0].message.content, /No live subagents/);
+		assert.match(h.sent[1].message.content, /actionable flag.*observations are data[^\n]*\n> CI-ready lot P1 \/ head 9ad3 has no run/);
+		assert.match(h.sent[3].message.content, /coverage unknown \(exit 2\)/);
+		assert.match(h.sent[4].message.content, /Project hook: no flag/);
+	});
+
+	it("does not treat a checked-in hook override as execution authority", async () => {
+		let invoked = 0;
+		const h = harness([], {
+			settings: { reportMinutes: 1, reportHook: "/usr/bin/true", reportHookCwd: "/tmp" },
+			runHook: async () => { invoked++; return { state: "flag", text: "" }; },
+		});
+		await h.start();
+		h.advance(MIN);
+		await h.tick();
+		assert.equal(invoked, 0);
+		assert.deepEqual(h.sent, []);
+	});
+
+	it("reports real request deltas across a summary, true UTC timestamps, idle age and parent in the same aside as an immediate alert", async () => {
+		const listeners: Listeners = [];
+		const messages = [assistant(T0 - 5 * MIN, 98_000)];
+		const h = harness([ref("P.W", messages, { listeners, runStartedAt: T0 })], { settings: { reportMinutes: 4, idleMinutes: 0, ceilingTokens: 0 } });
+		await h.start();
+		const first = assistant(T0 + MIN, 101_000);
+		messages.push(first);
+		emit(listeners, { type: "message_end", message: first });
+		emit(listeners, { type: "message_end", message: { role: "toolResult" } });
+		messages.length = 0; // the preceding requests disappear from the active context
+		const second = assistant(T0 + 2 * MIN, 50_000);
+		messages.push(second);
+		emit(listeners, { type: "message_end", message: second });
+		h.advance(4 * MIN);
+		emit(listeners, summaryEnd);
+		await h.tick();
+		assert.equal(h.sent.length, 1);
+		assert.match(h.sent[0].message.content, /Summary compaction:[\s\S]*Periodic report[\s\S]*P.W ← P: Δ2; last 2026-11-27 12:02Z; idle 2m; ctx 50K; open/);
+		h.advance(4 * MIN);
+		await h.tick();
+		assert.equal(h.sent.length, 1, "idle age alone is not progress");
+		messages.length = 0;
+		h.advance(4 * MIN);
+		await h.tick();
+		assert.equal(h.sent.length, 1, "history shrink alone is not progress");
+		const later = assistant(T0 + 13 * MIN, 55_000);
+		emit(listeners, { type: "message_end", message: later });
+		h.advance(4 * MIN);
+		await h.tick();
+		assert.match(h.sent[1].message.content, /P.W ← P: Δ1; last 2026-11-27 12:13Z; idle 3m; ctx 55K/);
+	});
+
+	it("recognizes an owned long-running OS job, excludes task/foreign jobs and re-arms the subtree after real work ends", { skip: process.platform === "win32" }, async () => {
+		const gate = spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"] });
+		await once(gate, "spawn");
+		const exited = once(gate, "exit");
+		try {
+			const old = [assistant(T0 - 60 * MIN, 10_000)];
+			const parent = ref("P", old, { hasPendingWake: true, cacheWarmingStatus: { state: "inactive", reason: "bridge compaction in progress" } });
+			const child = ref("P.W", old, { hasPendingWake: true, cacheWarmingStatus: { state: "scheduled" } });
+			let ownsGate = false;
+			child.session = {
+				...child.session,
+				getAsyncJobSnapshot: ({ recentLimit }) => {
+					assert.equal(recentLimit, 0);
+					return { running: [
+						{ id: "task-1", ownerId: "P.W", type: "task", status: "running" },
+						{ id: "job-foreign", ownerId: "other", type: "bash", status: "running", command: "true" },
+						...(ownsGate ? [{ id: "gate", ownerId: "P.W", type: "bash", status: "running", command: "run gate" }] : []),
+					] };
+				},
+				inspectAsyncJob: id => {
+					assert.equal(id, "gate");
+					return { pids: [gate.pid!] };
+				},
+			};
+			const refs = [parent, child];
+			const h = harness(refs);
+			await h.start();
+			await h.tick();
+			assert.equal(h.sent.length, 1);
+			assert.match(h.sent[0].message.content, /`P` .*whole subtree has no verified work/);
+			ownsGate = true;
+			h.advance(10 * MIN);
+			await h.tick();
+			assert.equal(h.sent.length, 1, "no alerts while a real quiet process owns the wake");
+			const main = ref("Main", [], { kind: "main" });
+			main.session = {
+				...main.session,
+				asyncJobManager: {
+					getRunningJobs: () => [{ id: "gate", ownerId: "P.W", type: "bash", status: "running", foreground: true, process: { pids: () => [gate.pid!] } }],
+					isDeliverySuppressed: () => true,
+				},
+			};
+			refs.push(main);
+			ownsGate = false; // The scoped inspection doesn't expose a foreground job.
+			h.advance(3 * MIN);
+			await h.tick();
+			assert.equal(h.sent.length, 1, "the native shared manager also covers a live foreground gate");
+			parent.session = {
+				...parent.session,
+				runStartedAt: T0 + 11 * MIN,
+				cacheWarmingStatus: { state: "inactive", reason: "refresh missed the cache" },
+			};
+			await h.tick();
+			await h.tick();
+			assert.equal(h.sent.length, 2, "one cache-only warning despite the live gate");
+			assert.match(h.sent[1].message.content, /Cache warming stopped: `P`/);
+			assert.doesNotMatch(h.sent[1].message.content, /- Idle:/);
+			gate.kill("SIGKILL");
+			await exited;
+			h.advance(MIN);
+			await h.tick();
+			assert.equal(h.sent.length, 2, "allow pending delivery to settle");
+			h.advance(MIN);
+			await h.tick();
+			await h.tick();
+			assert.equal(h.sent.length, 3, "stale running job with dead PID does not hide a new idle spell");
+			assert.match(h.sent[2].message.content, /`P` .*whole subtree has no verified work/);
+		} finally {
+			gate.kill("SIGKILL");
+			await exited;
+		}
+	});
+
+	it("keeps the v0.2 cache warning key while a child progresses and emits a separate stall after it finishes", async () => {
+		const warmer = { state: "scheduled", reason: "" };
+		const ownRunStart = T0 - 20 * MIN;
+		const childRequestedAt = T0 - MIN;
+		const parent = ref("P", [assistant(T0 - 40 * MIN, 10_000)], {
+			runStartedAt: ownRunStart, hasPendingWake: true, cacheWarmingStatus: warmer,
+		});
+		const child = ref("P.W", [assistant(childRequestedAt, 10_000)]);
+		const refs = [parent, child];
+		const h = harness(refs);
+		await h.start();
+		for (const [state, reason] of [
+			["scheduled", ""],
+			["refreshing", ""],
+			["inactive", "bridge compaction in progress"],
+			["inactive", "bridged by compaction"],
+		]) {
+			Object.assign(warmer, { state, reason });
+			await h.tick();
+			assert.equal(h.sent.length, 0, `cache remains protected: ${state} ${reason}`);
+		}
+		Object.assign(warmer, { state: "inactive", reason: "refresh missed the cache" });
+		await h.tick();
+		await h.tick();
+		assert.equal(h.sent.length, 1);
+		assert.match(h.sent[0].message.content, /Cache warming stopped: `P`.*refresh missed the cache/);
+		assert.doesNotMatch(h.sent[0].message.content, /- Idle:/);
+		const legacyKey = `idle|${parent.sessionFile}|${ownRunStart}`;
+		const seen = new Set<string>();
+		restoreSeen([{ type: "custom_message", customType: CUSTOM_TYPE, details: h.sent[0].message.details }], seen);
+		assert.deepEqual([...seen], [legacyKey]);
+		const restarted = harness(refs, {
+			branch: [{ type: "custom_message", customType: CUSTOM_TYPE, details: { version: 2, alerts: [{ kind: "idle", key: legacyKey }] } }],
+		});
+		await restarted.start();
+		await restarted.tick();
+		assert.deepEqual(restarted.sent, [], "the pre-existing v0.2 alert suppresses a duplicate");
+		refs.pop();
+		h.advance(MIN);
+		await h.tick();
+		await h.tick();
+		assert.equal(h.sent.length, 2);
+		assert.match(h.sent[1].message.content, /- Idle: `P`/);
+		restoreSeen([{ type: "custom_message", customType: CUSTOM_TYPE, details: h.sent[1].message.details }], seen);
+		assert.deepEqual([...seen], [legacyKey, `idle|${parent.sessionFile}|${childRequestedAt}`]);
+	});
+
+	it("checks Launch once for quiet scopes and only protects exact session-owned live services", async () => {
+		const scoped = (id: string, cwd: string, timestamp: number, hasPendingWake = true) => {
+			const worker = ref(id, [assistant(timestamp, 10_000)], { hasPendingWake });
+			worker.session = { ...worker.session, sessionManager: { getSessionId: () => `session:${id}`, getCwd: () => cwd } };
+			return worker;
+		};
+		const old = T0 - 20 * MIN;
+		const refs = [
+			scoped("P", "/repo", old), scoped("P.W", "/worktree", old), scoped("Adopted", "/worktree", old),
+			scoped("Other", "/repo", old), scoped("Dead", "/repo", old), scoped("Terminal", "/repo", old),
+			scoped("Detached", "/repo", old), scoped("Unowned", "/repo", old),
+			scoped("Fresh", "/do-not-check-fresh", T0 - MIN), scoped("NoWake", "/do-not-check-no-wake", old, false),
+		];
+		const live = { kind: "proc", state: "running", pids: [process.pid], policy: { hold: "leases" } };
+		let units: LaunchUnitLike[] = [
+			{ ...live, owner: "session:P.W" },
+			{ ...live, owner: "session:Adopted", state: "ready", policy: { hold: "persist" } },
+			{ ...live, owner: "Other" }, // An agent id is not its transcript session id.
+			{ ...live, owner: "session:Dead", pids: [] },
+			{ ...live, owner: "session:Terminal", state: "exited" },
+			{ ...live, owner: "session:Detached", policy: { hold: "detached" } },
+			live, // A project-wide or unowned service cannot protect anybody.
+		];
+		const reads: string[][] = [];
+		const h = harness(refs, {
+			listLaunchServices: async cwds => { reads.push([...cwds]); return units; },
+		});
+		await h.start();
+		assert.equal(reads.length, 0, "arming does not query Launch");
+		await h.tick();
+		assert.deepEqual(reads, [["/repo", "/worktree"]]);
+		assert.equal(h.sent.length, 1);
+		assert.doesNotMatch(h.sent[0].message.content, /- Idle: `(?:P|P\.W|Adopted|Fresh)`/);
+		for (const id of ["Other", "Dead", "Terminal", "Detached", "Unowned", "NoWake"]) {
+			assert.ok(h.sent[0].message.content.includes(`- Idle: \`${id}\``));
+		}
+		h.advance(3 * MIN);
+		await h.tick();
+		assert.equal(h.sent.length, 2);
+		assert.match(h.sent[1].message.content, /1 subagent alert:\n- Idle: `Fresh`/, "the fresh worker aged out, but the live services still protect their owners");
+		units = [];
+		h.advance(MIN);
+		await h.tick();
+		assert.equal(h.sent.length, 2, "allow the exit notification to settle");
+		h.advance(MIN);
+		await h.tick();
+		assert.equal(h.sent.length, 3);
+		assert.match(h.sent[2].message.content, /- Idle: `P`/);
+		assert.match(h.sent[2].message.content, /- Idle: `P\.W`/);
+		assert.match(h.sent[2].message.content, /- Idle: `Adopted`/);
+	});
+
+	it("labels a suspected wait unverified on broker failure and can later report a confirmed stall", async () => {
+		const worker = ref("P", [assistant(T0 - 20 * MIN, 10_000)], { hasPendingWake: true });
+		worker.session = { ...worker.session, sessionManager: { getSessionId: () => "session:P", getCwd: () => "/repo" } };
+		let unavailable = true;
+		const h = harness([worker], {
+			settings: { reportMinutes: 1, idleMinutes: 2 },
+			listLaunchServices: async () => { if (unavailable) throw new Error("broker unavailable"); return []; },
+		});
+		await h.start();
+		h.advance(MIN);
+		await h.tick();
+		await h.tick();
+		assert.equal(h.sent.length, 1);
+		assert.match(h.sent[0].message.content, /Launch service coverage unknown/);
+		assert.match(h.sent[0].message.content, /quiet \(Launch unverified\)/);
+		h.advance(MIN);
+		await h.tick();
+		assert.equal(h.sent.length, 1, "unchanged unknown coverage does not trigger another periodic wake");
+		unavailable = false;
+		await h.tick();
+		assert.equal(h.sent.length, 2);
+		assert.match(h.sent[1].message.content, /- Idle: `P`/);
+		assert.doesNotMatch(h.sent[1].message.content, /Launch service coverage unknown/);
+	});
+
+	it("does not lose an observed child request merely because the child leaves before the next check", async () => {
+		const listeners: Listeners = [];
+		const old = [assistant(T0 - 20 * MIN, 10_000)];
+		const refs = [ref("P", old, { hasPendingWake: true }), ref("P.W", old, { listeners })];
+		const h = harness(refs);
+		await h.start();
+		await h.tick();
+		assert.equal(h.sent.length, 1, "initial idle spell");
+		emit(listeners, { type: "message_end", message: assistant(T0 + MIN, 11_000) });
+		refs.pop();
+		h.advance(2 * MIN);
+		await h.tick();
+		assert.equal(h.sent.length, 1, "a real request happened in the subtree one minute ago");
+		h.advance(MIN);
+		await h.tick();
+		assert.equal(h.sent.length, 2, "rearmed after the child's new request");
+		assert.match(h.sent[1].message.content, /Idle: `P`/);
+	});
+
+	it("cancels the in-flight hook and managed interval on switch and shutdown without a late wake", async () => {
+		const callbacks: (() => void)[] = [];
+		const opts = {
+			settings: { reportMinutes: 1 },
+			userHookSettings: { reportHook: "/trusted/hook", reportHookCwd: "/tmp" },
+			runHook: (_executable: string, _ctx: WatchContext, signal: AbortSignal) => new Promise<HookResult>(resolve => {
+				const aborted = () => resolve({ state: "flag", text: "stale result" });
+				signal.addEventListener("abort", aborted, { once: true });
+				callbacks.push(aborted);
+			}),
+		};
+		const h = harness([], opts);
+		await h.start();
+		h.advance(MIN);
+		const first = h.tick();
+		await nextMacrotask();
+		assert.equal(callbacks.length, 1);
+		await h.switchTo("/elsewhere");
+		await first;
+		assert.ok(h.cleared.has(h.intervals[0]));
+		h.advance(MIN);
+		await h.tick();
+		assert.equal(callbacks.length, 1, "no executable authorized for the other cwd");
+		await h.switchTo("/tmp");
+		h.advance(MIN);
+		const second = h.tick();
+		await nextMacrotask();
+		assert.equal(callbacks.length, 2);
+		h.shutdown();
+		await second;
+		assert.ok(h.cleared.has(h.intervals[2]));
+		assert.deepEqual(h.sent, []);
+	});
+
+	it("delivers an independent hook flag with unknown registry coverage and recovers when the registry returns", async () => {
+		const worker = ref("W", [assistant(T0 - 3 * MIN, 1000)], { hasPendingWake: true });
+		worker.session = { ...worker.session, getAsyncJobSnapshot: () => { throw new Error("mirror not ready"); } };
+		let unavailable = true;
+		const h = harness([worker], {
+			settings: { reportMinutes: 1, idleMinutes: 2 },
+			userHookSettings: { reportHook: "/trusted/hook", reportHookCwd: "/tmp" },
+			runHook: async () => ({ state: "flag", text: "CI-ready head lacks a run" }),
+			registry: () => {
+				if (unavailable) throw new Error("registry unavailable");
+				return registryOf([worker]);
+			},
+		});
+		await h.start();
+		h.advance(MIN);
+		await h.tick();
+		assert.match(h.sent[0].message.content, /Agent registry unavailable[\s\S]*actionable flag[\s\S]*head lacks a run/);
+		unavailable = false;
+		await h.tick();
+		assert.match(h.sent[1].message.content, /Idle: .*wake sources are unverified/);
 	});
 
 	it("handover due: a shake that leaves the next request above 280K alerts, and is logged with its before and after", async () => {
