@@ -16,6 +16,7 @@ import {
 	evaluate,
 	firstReadingAfter,
 	formatAlerts,
+	formatTime,
 	formatTokens,
 	type MessageLike,
 	type RegistryLike,
@@ -63,6 +64,7 @@ function ref(id: string, messages: MessageLike[], extra: RefExtra = {}): AgentRe
 		session: {
 			agent: { state: { messages, streamMessage: streaming ? {} : null } },
 			runStartedAt: runStartedAt ?? T0 - 100 * MIN,
+			getAsyncJobSnapshot: () => ({ running: [] }),
 			...(hasPendingWake === undefined ? {} : { hasPendingWake }),
 			...(cacheWarmingStatus === undefined ? {} : { cacheWarmingStatus }),
 			...(listeners === undefined
@@ -239,7 +241,8 @@ describe("evaluate", () => {
 		const alerts = evaluate(snaps, T0, config, new Set());
 		assert.deepEqual(alerts.map(a => a.agent.id), ["Parent.Child", "Parent", "Parent.Child.Grandchild"]);
 		assert.match(formatAlerts(alerts, config), /`Parent` .*whole subtree has no verified work/);
-		assert.match(formatAlerts(alerts, config), /`Parent.Child.Grandchild` .*wake sources are unverified.*cache warmer has stopped/);
+		assert.match(formatAlerts(alerts, config), /`Parent.Child.Grandchild` .*cache warmer has stopped/);
+		assert.doesNotMatch(formatAlerts(alerts, config), /unverified/, "pending wakes alone are not failed coverage");
 	});
 
 	it("does not mistake a recently progressing grandchild for an idle subtree", () => {
@@ -308,6 +311,8 @@ describe("createAgentWatch", () => {
 
 	function harness(refs: AgentRefLike[], opts: {
 		branch?: BranchEntryLike[];
+		allEntries?: BranchEntryLike[];
+		startAt?: number;
 		kind?: string;
 		settings?: Record<string, unknown>;
 		userHookSettings?: Record<string, unknown>;
@@ -333,7 +338,12 @@ describe("createAgentWatch", () => {
 		const ctx: WatchContext = {
 			get cwd() { return cwd; },
 			agent: { kind, id: kind === "main" ? "Main" : "Sub" },
-			sessionManager: { getBranch: () => branch, getSessionId: () => sessionId },
+			sessionManager: {
+				getBranch: () => branch,
+				getEntries: () => opts.allEntries ?? branch,
+				getSessionId: () => sessionId,
+				getLeafId: () => branch.at(-1)?.id ?? null,
+			},
 			ui: { notify: message => void notices.push(message) },
 			setInterval: (fn, ms) => {
 				const timer = { fn, ms };
@@ -343,7 +353,7 @@ describe("createAgentWatch", () => {
 			setTimeout: () => { throw new Error("this harness injects the hook driver"); },
 			clearTimer: timer => { cleared.add(timer); },
 		};
-		let clock = T0;
+		let clock = opts.startAt ?? T0;
 		createAgentWatch(pi, {
 			registry: opts.registry ?? (() => registryOf(refs)),
 			loadSettings: async () => settings,
@@ -359,6 +369,8 @@ describe("createAgentWatch", () => {
 		});
 		return {
 			start: () => handlers.get("session_start")?.({}, ctx),
+			rebranch: () => handlers.get("session_branch")?.({}, ctx),
+			visitTree: () => handlers.get("session_tree")?.({}, ctx),
 			switchTo: (newCwd: string) => {
 				cwd = newCwd;
 				sessionId += "x";
@@ -423,7 +435,7 @@ describe("createAgentWatch", () => {
 		assert.equal(restarted.sent.length, 0);
 	});
 
-	it("checks the authorized hook with an empty registry, suppresses stable clear, and never skips an active flag", async () => {
+	it("checks the authorized hook with an empty registry, suppresses stable clear, and sends new flags promptly", async () => {
 		let result: HookResult = { state: "clear", text: "No queued work" };
 		const invocations: string[] = [];
 		const h = harness([], {
@@ -464,6 +476,200 @@ describe("createAgentWatch", () => {
 		await h.tick();
 		assert.equal(invoked, 0);
 		assert.deepEqual(h.sent, []);
+	});
+
+	function nativeMessage(id: string, role: string, at: number, stopReason?: string): BranchEntryLike {
+		return { id, type: "message", timestamp: new Date(at).toISOString(), message: { role, stopReason } };
+	}
+
+	it("keeps a recently real Main warm for at most twelve quiet windows without chasing any watcher reply", async () => {
+		const branch: BranchEntryLike[] = [nativeMessage("user", "user", T0 - MIN), nativeMessage("real", "assistant", T0, "stop")];
+		const agent = ref("P", [assistant(T0, 25_000)], { status: "idle" });
+		const h = harness([agent], { branch, settings: { reportMinutes: 50, ceilingTokens: 20_000, idleMinutes: 0 } });
+		await h.start();
+		await h.tick();
+		assert.match(h.sent[0].message.content, /Ceiling:/);
+		branch.push({ id: "alert", type: "custom_message", customType: CUSTOM_TYPE, details: h.sent[0].message.details });
+		branch.push(nativeMessage("alert-reply", "assistant", T0 + MIN, "toolUse"), nativeMessage("alert-tool", "toolResult", T0 + 2 * MIN), nativeMessage("alert-final", "assistant", T0 + 3 * MIN, "stop"));
+		for (let i = 1; i <= 16; i++) {
+			h.advance(50 * MIN);
+			await h.tick();
+			assert.equal(h.sent.length, 1 + Math.min(i, 12));
+			if (i <= 12) {
+				const message = h.sent[i].message;
+				assert.equal(message.content, "[agent-watch] Quiet check: no new activity or flags due; no action needed.");
+				branch.push({ id: `quiet-${i}`, type: "custom_message", customType: CUSTOM_TYPE, details: message.details });
+				branch.push(nativeMessage(`reply-${i}`, "assistant", T0 + (i * 50 + 1) * MIN, "stop"));
+			}
+		}
+	});
+
+	it("restores spent quiet windows through resume and rebranch without using the newest stored reply", async () => {
+		const settings = { reportMinutes: 1, idleMinutes: 0 };
+		const root = [nativeMessage("user", "user", T0 - MIN), nativeMessage("real", "assistant", T0, "stop")];
+		const branch = root.slice();
+		const h = harness([], { branch, settings });
+		await h.start();
+		for (let i = 1; i <= 11; i++) {
+			h.advance(MIN);
+			await h.tick();
+			branch.push({ id: `pulse-${i}`, type: "custom_message", customType: CUSTOM_TYPE, details: h.sent[i - 1].message.details });
+			branch.push(nativeMessage(`reply-${i}`, "assistant", T0 + i * MIN, "stop"));
+		}
+		const resumed = harness([], { branch, startAt: T0 + 11 * MIN, settings });
+		await resumed.start();
+		resumed.advance(MIN);
+		await resumed.tick();
+		assert.equal(resumed.sent.length, 1);
+		branch.push({ id: "last-pulse", type: "custom_message", customType: CUSTOM_TYPE, details: resumed.sent[0].message.details });
+		const rebranched = harness([], { branch: root, allEntries: branch, startAt: T0 + 12 * MIN, settings });
+		await rebranched.start();
+		rebranched.advance(MIN);
+		await rebranched.tick();
+		assert.deepEqual(rebranched.sent, [], "earlier fork of the same exchange cannot spend its windows again");
+		await resumed.rebranch();
+		resumed.advance(MIN);
+		await resumed.tick();
+		assert.equal(resumed.sent.length, 1);
+		const beforeTree = resumed.intervals.length;
+		await resumed.visitTree();
+		assert.equal(resumed.intervals.length, beforeTree + 1, "tree navigation rearms against the selected branch");
+		resumed.advance(MIN);
+		await resumed.tick();
+		assert.equal(resumed.sent.length, 1, "tree navigation cannot renew an exhausted allowance");
+	});
+
+	it("does not keep ancient, uncaused, or unfinished Main turns warm, but honors real mixed operator and child deliveries", async () => {
+		const branch = [
+			nativeMessage("old-user", "user", T0 - 700 * MIN),
+			nativeMessage("old-real", "assistant", T0 - 690 * MIN, "stop"),
+			nativeMessage("uncaused", "assistant", T0 - MIN, "stop"),
+		];
+		const h = harness([], { branch, settings: { reportMinutes: 1 } });
+		await h.start();
+		h.advance(MIN);
+		await h.tick();
+		assert.deepEqual(h.sent, []);
+		branch.push(nativeMessage("user-only", "user", T0 + MIN));
+		h.advance(MIN);
+		await h.tick();
+		assert.deepEqual(h.sent, [], "not merely a user input without a real request");
+		branch.push({ id: "mixed-watch", type: "custom_message", customType: CUSTOM_TYPE });
+		branch.push(nativeMessage("mixed-user-reply", "assistant", T0 + 2 * MIN, "stop"));
+		h.advance(MIN);
+		await h.tick();
+		assert.equal(h.sent.length, 1, "operator input still counts when a watcher alert arrives in the same turn");
+		h.advance(601 * MIN);
+		await h.tick();
+		assert.equal(h.sent.length, 1);
+		branch.push({ id: "child", type: "custom_message", customType: "irc:incoming", details: { from: "W" } });
+		branch.push({ id: "mixed-watch-2", type: "custom_message", customType: CUSTOM_TYPE });
+		branch.push(nativeMessage("mixed-child-reply", "assistant", T0 + 604 * MIN, "stop"));
+		h.advance(MIN);
+		await h.tick();
+		assert.equal(h.sent.length, 2, "independent native child activity also renews the allowance");
+	});
+
+	it("backs off unchanged hook flags across resume, caps at eight windows, and delivers changed or rearmed flags immediately", async () => {
+		let result: HookResult = { state: "flag", text: "missing run on head A" };
+		const branch: BranchEntryLike[] = [];
+		const opts = {
+			branch, settings: { reportMinutes: 1 },
+			userHookSettings: { reportHook: "/trusted/hook", reportHookCwd: "/tmp" },
+			runHook: async () => result,
+		};
+		let h = harness([], opts);
+		await h.start();
+		const reminderWindows: number[] = [];
+		for (let window = 1; window <= 25; window++) {
+			if (window === 10) {
+				h.shutdown();
+				h = harness([], { ...opts, startAt: T0 + 9 * MIN });
+				await h.start();
+			}
+			const before = h.sent.length;
+			h.advance(MIN);
+			await h.tick();
+			if (h.sent.length !== before) {
+				reminderWindows.push(window);
+				const message = h.sent.at(-1)!.message;
+				assert.match(message.content, /actionable flag.*\n> missing run on head A/);
+				branch.push({ id: `reminder-${window}`, type: "custom_message", customType: CUSTOM_TYPE, details: message.details });
+			}
+		}
+		assert.deepEqual(reminderWindows, [1, 2, 4, 8, 16, 24]);
+		result = { state: "flag", text: "missing run on head B" };
+		h.advance(MIN);
+		await h.tick();
+		assert.match(h.sent.at(-1)!.message.content, /head B/);
+		result = { state: "clear", text: "" };
+		h.advance(MIN);
+		await h.tick();
+		assert.match(h.sent.at(-1)!.message.content, /Project hook: no flag/);
+		result = { state: "flag", text: "missing run on head B" };
+		h.advance(MIN);
+		await h.tick();
+		assert.match(h.sent.at(-1)!.message.content, /actionable flag.*\n> missing run on head B/);
+	});
+
+	it("backs off a persistent stall but reports recovery and a new idle spell", async () => {
+		const messages = [assistant(T0 - 3 * MIN, 1000)];
+		const h = harness([ref("W", messages, { hasPendingWake: true })], { settings: { reportMinutes: 1, idleMinutes: 2 } });
+		await h.start();
+		const wakes: number[] = [];
+		for (let window = 0; window <= 23; window++) {
+			const before = h.sent.length;
+			await h.tick();
+			if (h.sent.length !== before) wakes.push(window);
+			if (window < 23) h.advance(MIN);
+		}
+		assert.deepEqual(wakes, [0, 1, 3, 7, 15, 23]);
+		assert.doesNotMatch(h.sent[0].message.content, /unverified/);
+		assert.match(h.sent[0].message.content, /last own request 2026-11-27 11:57Z/);
+		assert.equal(formatTime(Date.parse("2026-11-27T23:15:00-03:00")), "2026-11-28 02:15Z");
+		messages.push(assistant(T0 + 24 * MIN, 1000));
+		h.advance(MIN);
+		await h.tick();
+		assert.match(h.sent.at(-1)!.message.content, /open\./);
+		h.advance(2 * MIN);
+		await h.tick();
+		assert.match(h.sent.at(-1)!.message.content, /- Idle: `W`/);
+	});
+
+	it("shows live native job start and output ages as evidence without waking for increasing ages or output alone", async () => {
+		let outputAt = T0 - 2 * MIN;
+		const worker = ref("W", [assistant(T0 - 20 * MIN, 1000)]);
+		const main = ref("Main", [], { kind: "main" });
+		main.session = {
+			...main.session,
+			asyncJobManager: {
+				getRunningJobs: () => [{
+					id: "gate", type: "bash", status: "running", ownerId: "W", foreground: true,
+					startTime: T0 - 30 * MIN, process: { pids: () => [process.pid], outputModified: () => outputAt },
+				}],
+			},
+		};
+		let result: HookResult = { state: "clear", text: "initial snapshot" };
+		const h = harness([worker, main], {
+			settings: { reportMinutes: 1, idleMinutes: 2 },
+			userHookSettings: { reportHook: "/trusted/hook", reportHookCwd: "/tmp" },
+			runHook: async () => result,
+		});
+		await h.start();
+		h.advance(MIN);
+		await h.tick();
+		assert.match(h.sent[0].message.content, /active; job age 31m; last output 3m ago/);
+		assert.doesNotMatch(h.sent[0].message.content, /- Idle:/);
+		h.advance(MIN);
+		await h.tick();
+		outputAt = T0 + 2 * MIN;
+		h.advance(MIN);
+		await h.tick();
+		assert.equal(h.sent.length, 1);
+		result = { state: "clear", text: "new external evidence" };
+		h.advance(MIN);
+		await h.tick();
+		assert.match(h.sent[1].message.content, /active; job age 34m; last output 2m ago/);
 	});
 
 	it("reports real request deltas across a summary, true UTC timestamps, idle age and parent in the same aside as an immediate alert", async () => {

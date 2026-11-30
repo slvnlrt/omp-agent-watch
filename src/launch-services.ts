@@ -9,6 +9,7 @@ export interface LaunchUnitLike {
 	state: string;
 	pids: readonly number[];
 	policy: { hold: string };
+	startedAt?: number;
 }
 
 /** `launch/services.ts` uses a spawn-capable client. Reuse its native line IPC and v1 list RPC

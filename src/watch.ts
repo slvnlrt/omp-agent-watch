@@ -13,6 +13,7 @@
  * plain fakes; `index.ts` wires it to Oh My Pi's agent registry, plugin settings and data directory.
  */
 
+import { createHash } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
 import type { LaunchUnitLike } from "./launch-services.ts";
 import { formatHook, type HookResult } from "./report-hook.ts";
@@ -20,6 +21,12 @@ import { formatHook, type HookResult } from "./report-hook.ts";
 export const PLUGIN_NAME = "omp-agent-watch";
 /** `customType` of the notifications sent to the main agent; also the dedupe record. */
 export const CUSTOM_TYPE = "omp-agent-watch";
+
+const QUIET_WINDOWS = 12;
+const QUIET_MAX_MS = 10 * 60 * 60_000;
+/** Cadence delays after each notification, capped at eight windows. */
+const REMINDER_DELAYS = [1, 2, 4, 8] as const;
+const REAL_CUSTOM_INPUTS: Readonly<Record<string, true>> = { "irc:incoming": true, "async-result": true, "async-notify": true, "launch-completion": true };
 
 export interface WatchConfig {
 	/** Alert when a subagent's context is still above this many tokens after an automatic shake; 0 disables. */
@@ -66,12 +73,13 @@ export interface RunningJobLike {
 	status: string;
 	ownerId?: string;
 	command?: string;
+	startTime?: number;
 }
 
 interface JobManagerLike {
 	getRunningJobs(): readonly (Omit<RunningJobLike, "command"> & {
 		foreground?: unknown;
-		process?: { pids(): readonly number[] };
+		process?: { pids(): readonly number[]; outputModified?(): number | undefined };
 	})[];
 	isDeliverySuppressed?(id: string): boolean;
 }
@@ -88,7 +96,7 @@ export interface SessionLike {
 	/** Local main AgentSession only; worker mirrors offer the snapshot and inspection methods below. */
 	readonly asyncJobManager?: JobManagerLike;
 	getAsyncJobSnapshot?(options: { recentLimit: number }): { running: readonly RunningJobLike[] } | null;
-	inspectAsyncJob?(id: string): { pids: readonly number[] } | undefined;
+	inspectAsyncJob?(id: string): { pids: readonly number[]; outputModified?: number } | undefined;
 	/** Session events (in-process sessions and worker-thread mirrors alike); returns the unsubscribe function. */
 	subscribe?(listener: (event: unknown) => void): (() => void) | void;
 }
@@ -109,15 +117,24 @@ export interface RegistryLike {
 }
 
 export interface BranchEntryLike {
+	id?: string;
+	timestamp?: string;
 	type?: string;
 	customType?: string;
+	excludeFromContext?: boolean;
+	message?: { role?: string; timestamp?: number; stopReason?: string; customType?: string };
 	details?: unknown;
 }
 
 export interface WatchContext {
 	readonly cwd: string;
 	readonly agent?: { kind: string; id: string };
-	readonly sessionManager: { getBranch(): readonly BranchEntryLike[]; getSessionId?(): string };
+	readonly sessionManager: {
+		getBranch(): readonly BranchEntryLike[];
+		getEntries?(): readonly BranchEntryLike[];
+		getSessionId?(): string;
+		getLeafId?(): string | null;
+	};
 	readonly ui?: { notify(message: string, level?: "info" | "warning" | "error"): void };
 	setInterval(callback: () => unknown, ms: number): unknown;
 	setTimeout(callback: () => void, ms: number): unknown;
@@ -296,6 +313,7 @@ export interface AgentSnapshot extends AgentIdentity {
 	jobCoverageUnknown?: boolean;
 	launchCoverageUnknown?: boolean;
 	liveJob?: boolean;
+	jobEvidence?: JobEvidence;
 	/** Why OMP's cache warmer stopped, when exposed by a local session. */
 	warmingStopped?: string;
 	/** Cumulative completed conversational requests observed by this watcher. */
@@ -387,16 +405,28 @@ function hasLivePid(pids: readonly number[]): boolean {
 	return false;
 }
 
+interface JobEvidence {
+	startedAt?: number;
+	outputAt?: number;
+}
+
 /** Read the shared manager once. Unlike inspectAsyncJob this includes foreground bash jobs. */
-function liveJobOwners(main: AgentRefLike | undefined): Set<string> | undefined {
+function liveJobOwners(main: AgentRefLike | undefined): Map<string, JobEvidence> | undefined {
 	try {
 		const manager = main?.session?.asyncJobManager;
 		if (!manager) return undefined;
-		const owners = new Set<string>();
+		const owners = new Map<string, JobEvidence>();
 		for (const job of manager.getRunningJobs()) {
 			if (job.status !== "running" || job.type !== "bash" || !job.ownerId || !job.process || owners.has(job.ownerId)) continue;
 			if (!job.foreground && manager.isDeliverySuppressed?.(job.id)) continue;
-			if (hasLivePid(job.process.pids())) owners.add(job.ownerId);
+			if (!hasLivePid(job.process.pids())) continue;
+			const evidence: JobEvidence = { startedAt: job.startTime };
+			try {
+				evidence.outputAt = job.process.outputModified?.();
+			} catch {
+				// Optional output evidence cannot invalidate the proven live process.
+			}
+			owners.set(job.ownerId, evidence);
 		}
 		return owners;
 	} catch {
@@ -407,12 +437,13 @@ function liveJobOwners(main: AgentRefLike | undefined): Set<string> | undefined 
 /** A task job or queued delivery can represent the very same dead wait; only a live owned OS process is evidence. */
 function probeJob(session: SessionLike, agent: AgentSnapshot): void {
 	try {
-		if (!session.getAsyncJobSnapshot) {
+		const view = session.getAsyncJobSnapshot?.({ recentLimit: 0 });
+		if (!view) {
 			agent.jobCoverageUnknown = true;
 			return;
 		}
-		const jobs = session.getAsyncJobSnapshot({ recentLimit: 0 })?.running;
-		for (const job of jobs ?? []) {
+		const jobs = view.running;
+		for (const job of jobs) {
 			if (job.status !== "running" || job.ownerId !== agent.id || job.type !== "bash" || !job.command) continue;
 			const inspection = session.inspectAsyncJob?.(job.id);
 			if (!inspection) {
@@ -421,6 +452,7 @@ function probeJob(session: SessionLike, agent: AgentSnapshot): void {
 			}
 			if (hasLivePid(inspection.pids)) {
 				agent.liveJob = true;
+				agent.jobEvidence = { startedAt: job.startTime, outputAt: inspection.outputModified };
 				return;
 			}
 		}
@@ -433,6 +465,7 @@ interface SubtreeWork {
 	at: number;
 	active: boolean;
 	hasDescendant: boolean;
+	jobCoverageUnknown: boolean;
 	launchCoverageUnknown: boolean;
 }
 
@@ -449,7 +482,8 @@ function subtreeWork(
 		const active = agent.running && (agent.requesting || agent.liveJob === true);
 		const entry = {
 			at: Math.max(active ? now : agent.lastActivityAt, previous.get(agent.key)?.at ?? 0),
-			active, hasDescendant: false, launchCoverageUnknown: agent.launchCoverageUnknown === true,
+			active, hasDescendant: false,
+			jobCoverageUnknown: agent.jobCoverageUnknown === true, launchCoverageUnknown: agent.launchCoverageUnknown === true,
 		};
 		byId.set(agent.id, { agent, work: entry, children: 0 });
 		work.set(agent.key, entry);
@@ -467,6 +501,7 @@ function subtreeWork(
 		parent.work.at = Math.max(parent.work.at, child.at);
 		parent.work.active ||= child.active;
 		parent.work.hasDescendant = true;
+		parent.work.jobCoverageUnknown ||= child.jobCoverageUnknown;
 		parent.work.launchCoverageUnknown ||= child.launchCoverageUnknown;
 		if (--parent.children === 0) leaves.push(parent);
 	}
@@ -622,14 +657,9 @@ export function formatTokens(tokens: number): string {
 	return String(tokens);
 }
 
-/** Local wall-clock time with its UTC offset, e.g. `2026-11-27 14:03 UTC+01:00`. */
+/** UTC wall-clock time, e.g. `2026-11-27 13:03Z`. */
 export function formatTime(ms: number): string {
-	const d = new Date(ms);
-	const pad = (n: number) => String(n).padStart(2, "0");
-	const offset = -d.getTimezoneOffset();
-	const sign = offset >= 0 ? "+" : "-";
-	const abs = Math.abs(offset);
-	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())} UTC${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+	return new Date(ms).toISOString().slice(0, 16).replace("T", " ") + "Z";
 }
 
 export function formatAlerts(alerts: readonly Alert[], config: WatchConfig): string {
@@ -662,7 +692,7 @@ export function formatAlerts(alerts: readonly Alert[], config: WatchConfig): str
 				const last = agent.lastRequestAt === undefined ? "no recorded model request" : `last own request ${formatTime(agent.lastRequestAt)}`;
 				const quiet = alert.work.hasDescendant ? "its whole subtree has no verified work" : "no verified live work";
 				const unknown = alert.work.launchCoverageUnknown ? "; Launch service coverage unknown"
-					: agent.jobCoverageUnknown || agent.pendingWake ? "; some wake sources are unverified" : "";
+					: alert.work.jobCoverageUnknown ? "; some wake sources are unverified (job coverage unavailable)" : "";
 				const stopped = agent.warmingStopped ? `; its cache warmer has stopped (${agent.warmingStopped})` : "";
 				return `- Idle: ${who} has made no model request for at least ${Math.floor(idleMs / 60_000)} min (${last}; threshold ${config.idleMinutes} min) and is still running; ${quiet}${unknown}${stopped}; context ${ctx}; model ${model}. Check its handover, descendants and owned jobs before waking or retiring it.`;
 			}
@@ -687,6 +717,7 @@ interface AlertRecord {
 export interface NotificationDetails {
 	version: 2;
 	alerts: AlertRecord[];
+	watch?: WatchReceipt;
 }
 
 function recordOf(alert: Alert): AlertRecord {
@@ -713,6 +744,76 @@ export function restoreSeen(entries: readonly BranchEntryLike[], into: Set<strin
 	}
 }
 
+interface Reminder {
+	key: string;
+	at: number;
+	sends: number;
+}
+
+interface WatchReceipt {
+	quiet?: { realAt: number; sent: number };
+	reminders: Reminder[];
+	hookDigest?: string;
+}
+
+interface MainActivity {
+	leafId?: string;
+	pendingReal?: boolean;
+	pendingWatch?: boolean;
+	continuingReal?: boolean;
+	realAt?: number;
+	quietSent: number;
+}
+
+/** Follow native branch input records into assistant requests, never infer cause from a reply alone. */
+function readMainActivity(branch: readonly BranchEntryLike[], prior: MainActivity): MainActivity {
+	let previous = prior.leafId ? branch.length - 1 : -1;
+	while (previous >= 0 && branch[previous]?.id !== prior.leafId) previous--;
+	const activity: MainActivity = previous < 0 ? { quietSent: 0 } : prior;
+	for (let i = previous + 1; i < branch.length; i++) {
+		const entry = branch[i]!;
+		const message = entry.type === "message" ? entry.message : undefined;
+		const kind = entry.type === "custom_message" ? entry.customType : message?.role === "custom" ? message.customType : undefined;
+		if (kind === CUSTOM_TYPE) {
+			const quiet = (entry.details as Partial<NotificationDetails> | undefined)?.watch?.quiet;
+			if (quiet?.realAt !== undefined && quiet.realAt === activity.realAt && Number.isInteger(quiet.sent)) {
+				activity.quietSent = Math.max(activity.quietSent, Math.min(QUIET_WINDOWS, quiet.sent));
+			}
+			if (!entry.excludeFromContext) activity.pendingWatch = true;
+		} else if (message?.role === "user" || (kind && !entry.excludeFromContext && Object.hasOwn(REAL_CUSTOM_INPUTS, kind))) {
+			activity.pendingReal = true;
+		} else if (message?.role === "toolResult" && activity.continuingReal) {
+			// A watcher aside at a real tool boundary must not hide that real continuation.
+			activity.pendingReal = true;
+		} else if (message?.role === "assistant") {
+			const real = activity.pendingReal || (!activity.pendingWatch && activity.continuingReal);
+			activity.pendingReal = activity.pendingWatch = false;
+			activity.continuingReal = real === true && message.stopReason === "toolUse";
+			const at = entry.timestamp === undefined ? message.timestamp : Date.parse(entry.timestamp);
+			if (real && message.stopReason !== "error" && message.stopReason !== "aborted"
+				&& at !== undefined && Number.isFinite(at) && (activity.realAt === undefined || at > activity.realAt)) {
+				activity.realAt = at;
+				activity.quietSent = 0;
+			}
+		}
+	}
+	if (activity.realAt === prior.realAt) activity.quietSent = Math.max(activity.quietSent, prior.quietSent);
+	activity.leafId = branch.at(-1)?.id;
+	return activity;
+}
+
+function digestHook(hook: HookResult | undefined): string | undefined {
+	if (!hook || hook.state === "clear" && !hook.text) return undefined;
+	const reason = hook.state === "unknown" ? hook.reason : "";
+	return createHash("sha256").update(JSON.stringify([hook.state, reason, hook.text ?? ""])).digest("hex");
+}
+
+function reminderDue(previous: Reminder | undefined, at: number, period: number): boolean {
+	if (!previous) return true;
+	const windows = REMINDER_DELAYS[Math.min(previous.sends - 1, REMINDER_DELAYS.length - 1)]!;
+	return at - previous.at >= windows * period;
+}
+
 interface ReportRow {
 	agent: AgentSnapshot;
 	state: "stalled" | "quiet (Launch unverified)" | "active" | "open" | "settled";
@@ -722,7 +823,7 @@ interface ReportRow {
 interface PeriodicReport {
 	at: number;
 	rows: Map<string, ReportRow>;
-	hook?: HookResult;
+	hookDigest?: string;
 	registryUnavailable?: boolean;
 }
 
@@ -734,13 +835,10 @@ function buildReport(
 	now: number,
 	config: WatchConfig,
 ): { report: PeriodicReport; notable: boolean } {
-	const hookKey = (value: HookResult | undefined) => value?.state === "unknown" ? value.reason : undefined;
-	const hookChanged = hook?.state === "flag"
-		|| (hookKey(hook) !== hookKey(previous.hook))
-		|| (hook?.text ?? "") !== (previous.hook?.text ?? "")
-		|| previous.hook?.state === "flag";
+	const hookDigest = digestHook(hook);
+	const hookChanged = hookDigest !== previous.hookDigest;
 	if (!snapshots) {
-		return { report: { ...previous, hook, registryUnavailable: true }, notable: hookChanged || !previous.registryUnavailable };
+		return { report: { ...previous, hookDigest, registryUnavailable: true }, notable: hookChanged || !previous.registryUnavailable };
 	}
 	let notable = hookChanged || !!previous.registryUnavailable || snapshots.length !== previous.rows.size;
 	const rows = new Map<string, ReportRow>();
@@ -753,24 +851,29 @@ function buildReport(
 		const previousRequests = old?.agent.requests ?? 0;
 		const delta = agent.requests === undefined || agent.countedSince === undefined || agent.countedSince > previous.at || agent.requests < previousRequests
 			? undefined : agent.requests - previousRequests;
-		notable ||= state === "stalled" || !old || delta !== undefined && delta > 0
+		notable ||= !old || delta !== undefined && delta > 0
 			|| agent.lastRequestAt !== old.agent.lastRequestAt || agent.contextTokens !== old.agent.contextTokens
 			|| agent.parentId !== old.agent.parentId || state !== old.state;
 		rows.set(agent.key, { agent, state, delta });
 	}
-	return { report: { at: now, rows, hook }, notable };
+	return { report: { at: now, rows, hookDigest }, notable };
 }
 
-function formatReport(report: PeriodicReport, at: number): string {
+function formatReport(report: PeriodicReport, at: number, hook: HookResult | undefined): string {
 	const lines = [`[agent-watch] Periodic report (${formatTime(at)}); Δ = completed requests since the previous available sample:`];
 	if (report.registryUnavailable) lines.push("- Agent registry unavailable; subagent coverage unknown.");
 	else if (report.rows.size === 0) lines.push("- No live subagents.");
 	if (!report.registryUnavailable) for (const { agent, state, delta } of report.rows.values()) {
-		const last = agent.lastRequestAt === undefined ? "—" : new Date(agent.lastRequestAt).toISOString().slice(0, 16).replace("T", " ") + "Z";
+		const last = agent.lastRequestAt === undefined ? "—" : formatTime(agent.lastRequestAt);
 		const age = agent.running && !agent.requesting ? `${Math.max(0, Math.floor((report.at - agent.lastActivityAt) / 60_000))}m` : "—";
-		lines.push(`- ${agent.id} ← ${agent.parentId}: Δ${delta ?? "?"}; last ${last}; idle ${age}; ctx ${agent.contextTokens === undefined ? "?" : formatTokens(agent.contextTokens)}; ${state}.`);
+		const evidence = agent.jobEvidence;
+		const jobAge = evidence?.startedAt !== undefined && Number.isFinite(evidence.startedAt)
+			? `; job age ${Math.max(0, Math.floor((at - evidence.startedAt) / 60_000))}m` : "";
+		const outputAge = evidence?.outputAt !== undefined && Number.isFinite(evidence.outputAt)
+			? `; last output ${Math.max(0, Math.floor((at - evidence.outputAt) / 60_000))}m ago` : "";
+		lines.push(`- ${agent.id} ← ${agent.parentId}: Δ${delta ?? "?"}; last ${last}; idle ${age}; ctx ${agent.contextTokens === undefined ? "?" : formatTokens(agent.contextTokens)}; ${state}${jobAge}${outputAge}.`);
 	}
-	if (report.hook) lines.push(formatHook(report.hook));
+	if (hook) lines.push(formatHook(hook));
 	return lines.join("\n");
 }
 
@@ -784,6 +887,9 @@ interface WatchRun {
 	dueAt: number;
 	report: PeriodicReport;
 	work: Map<string, SubtreeWork>;
+	main: MainActivity;
+	reminders: Map<string, Reminder>;
+	recovered: boolean;
 }
 
 interface WatchSample {
@@ -962,13 +1068,13 @@ export function createAgentWatch(pi: WatchApi, deps: WatchDeps): void {
 		return resolved;
 	};
 
-	const sample = (state: WatchRun, at: number, config: WatchConfig): WatchSample => {
+	const sample = (state: WatchRun, at: number, config: WatchConfig, includeJobEvidence = false): WatchSample => {
 		const registry = deps.registry();
 		const refs = registry.list();
 		const departed = syncSubscriptions(refs, state.report.at, at);
 		const snapshots: AgentSnapshot[] = [];
 		const possibleLaunch = new Map<AgentSnapshot, SessionLike>();
-		let knownOwners: Set<string> | undefined;
+		let knownOwners: Map<string, JobEvidence> | undefined;
 		let checkedManager = false;
 		for (const ref of refs) {
 			if (ref.kind !== "sub" || !ref.session) continue;
@@ -988,16 +1094,20 @@ export function createAgentWatch(pi: WatchApi, deps: WatchDeps): void {
 				}
 				agent.contextTokens = sub.context?.tokens ?? agent.contextTokens;
 			}
-			if (config.idleMinutes > 0 && agent.running && !agent.requesting
-				&& at - agent.lastActivityAt >= config.idleMinutes * 60_000) {
+			const quiet = config.idleMinutes > 0 && at - agent.lastActivityAt >= config.idleMinutes * 60_000;
+			if (agent.running && !agent.requesting && (quiet || includeJobEvidence)) {
 				if (!checkedManager) {
 					checkedManager = true;
 					knownOwners = liveJobOwners(refs.find(ref => ref.kind === "main" && ref.id === state.ctx.agent?.id));
 				}
-				if (knownOwners) agent.liveJob = knownOwners.has(agent.id);
-				else probeJob(ref.session, agent);
+				if (knownOwners) {
+					agent.jobEvidence = knownOwners.get(agent.id);
+					agent.liveJob = agent.jobEvidence !== undefined;
+				} else if (quiet) {
+					probeJob(ref.session, agent);
+				}
 				// An owned launch is itself a pending wake on 19.3.0. Missing mirror data is not a negative.
-				if (deps.listLaunchServices && agent.pendingWake !== false && !agent.liveJob) possibleLaunch.set(agent, ref.session);
+				if (quiet && deps.listLaunchServices && agent.pendingWake !== false && !agent.liveJob) possibleLaunch.set(agent, ref.session);
 			}
 			snapshots.push(agent);
 		}
@@ -1041,6 +1151,7 @@ export function createAgentWatch(pi: WatchApi, deps: WatchDeps): void {
 						|| (unit.policy.hold !== "leases" && unit.policy.hold !== "persist")
 						|| !hasLivePid(unit.pids)) continue;
 					agent.liveJob = true;
+					agent.jobEvidence = { startedAt: unit.startedAt };
 					changed = true;
 				}
 			} catch {
@@ -1079,9 +1190,11 @@ export function createAgentWatch(pi: WatchApi, deps: WatchDeps): void {
 				if (!current(state)) return;
 			}
 			const at = now();
+			// Compare report slots, not the variable time taken by a hook or broker check.
+			const reminderAt = due ? state.dueAt + Math.floor((at - state.dueAt) / period) * period : at;
 			let snapshots: AgentSnapshot[] | undefined;
 			try {
-				const sampled = sample(state, at, config);
+				const sampled = sample(state, at, config, due);
 				if (sampled.possibleLaunch.size > 0) await verifyLaunch(sampled, state, at);
 				if (!current(state)) return;
 				snapshots = sampled.snapshots;
@@ -1091,23 +1204,81 @@ export function createAgentWatch(pi: WatchApi, deps: WatchDeps): void {
 			}
 			const alerts = evaluate(snapshots ?? [], at, config, seen, { shakes, summaries }, state.work);
 			const periodic = due ? buildReport(snapshots, state.work, state.report, hook, at, config) : undefined;
-			const content = [];
+			const content: string[] = [];
+			const dueReminders = new Set<string>();
+			const newAlertKeys = new Set(alerts.map(alert => alert.key));
+			if (snapshots) {
+				const activeStalls = new Set<string>();
+				for (const agent of snapshots) {
+					const work = state.work.get(agent.key);
+					if (!work || !isStalled(agent, work, at, config)) continue;
+					const key = `idle|${agent.key}|${work.at}`;
+					activeStalls.add(key);
+					if (work.launchCoverageUnknown || work.jobCoverageUnknown) continue;
+					const previous = state.reminders.get(key);
+					if (newAlertKeys.has(key) || (periodic && reminderDue(previous, reminderAt, period))) {
+						dueReminders.add(key);
+					}
+				}
+				for (const key of state.reminders.keys()) {
+					if (key.startsWith("idle|") && !activeStalls.has(key)) {
+						state.reminders.delete(key);
+						state.recovered = true;
+					}
+				}
+			}
 			if (alerts.length > 0) content.push(formatAlerts(alerts, config));
-			if (periodic && (periodic.notable || alerts.length > 0)) content.push(formatReport(periodic.report, at));
+			let quietPulse = false;
+			if (periodic) {
+				const hookKey = hook?.state === "flag" ? `hook|${periodic.report.hookDigest}` : undefined;
+				for (const key of state.reminders.keys()) if (key.startsWith("hook|") && key !== hookKey) state.reminders.delete(key);
+				const showHook = hookKey === undefined || reminderDue(state.reminders.get(hookKey), reminderAt, period);
+				if (hookKey !== undefined && showHook) dueReminders.add(hookKey);
+				if (periodic.notable || state.recovered || alerts.length > 0 || dueReminders.size > 0) {
+					content.push(formatReport(periodic.report, at, showHook ? hook : undefined));
+				} else {
+					try {
+						const leafId = ctx.sessionManager.getLeafId?.();
+						if (!leafId || leafId !== state.main.leafId) state.main = readMainActivity(ctx.sessionManager.getBranch(), state.main);
+						const { realAt, quietSent } = state.main;
+						quietPulse = realAt !== undefined && at >= realAt && at - realAt <= QUIET_MAX_MS && quietSent < QUIET_WINDOWS;
+					} catch {
+						// No transcript evidence: fail closed on quiet maintenance, not on normal notices.
+					}
+					if (quietPulse) content.push("[agent-watch] Quiet check: no new activity or flags due; no action needed.");
+				}
+			}
 			if (content.length > 0) {
-				const details: NotificationDetails = { version: 2, alerts: alerts.map(recordOf) };
+				const reminders = new Map(state.reminders);
+				for (const key of dueReminders) {
+					const sends = Math.min(REMINDER_DELAYS.length, (reminders.get(key)?.sends ?? 0) + 1);
+					reminders.set(key, { key, at: reminderAt, sends });
+				}
+				const quietSent = state.main.quietSent + Number(quietPulse);
+				const realAt = state.main.realAt;
+				const details: NotificationDetails = {
+					version: 2, alerts: alerts.map(recordOf),
+					watch: {
+						quiet: realAt === undefined ? undefined : { realAt, sent: quietSent },
+						reminders: [...reminders.values()],
+						hookDigest: periodic ? periodic.report.hookDigest : state.report.hookDigest,
+					},
+				};
 				pi.sendMessage(
 					{ customType: CUSTOM_TYPE, content: content.join("\n\n"), display: true, details, attribution: "agent" },
 					{ deliverAs: "aside", triggerTurn: true },
 				);
+				state.reminders = reminders;
+				state.main.quietSent = quietSent;
 				for (const alert of alerts) seen.add(alert.key);
 				sent += alerts.length;
 			}
 			summaries = [];
 			shakes = [];
 			if (periodic) {
+				state.recovered = false;
 				state.report = periodic.report;
-				state.dueAt = at + period;
+				state.dueAt = reminderAt + period;
 			}
 		} catch {
 			reportProblem("could not complete a watch check; monitoring will retry", ctx);
@@ -1126,14 +1297,55 @@ export function createAgentWatch(pi: WatchApi, deps: WatchDeps): void {
 
 	const arm = async (_event: unknown, ctx: WatchContext): Promise<void> => {
 		if (ctx.agent?.kind !== "main") return;
+		const previous = run;
 		stop();
 		const at = now();
 		const state: WatchRun = {
 			ctx, sessionId: ctx.sessionManager.getSessionId?.(), controller: new AbortController(), ticking: false,
 			period: 0, dueAt: Infinity, report: { at, rows: new Map() }, work: new Map(),
+			main: { quietSent: 0 }, reminders: new Map(), recovered: false,
 		};
 		run = state;
-		restoreSeen(ctx.sessionManager.getBranch(), seen);
+		let branch: readonly BranchEntryLike[] = [];
+		try {
+			branch = ctx.sessionManager.getBranch();
+		} catch {
+			reportProblem("could not restore the transcript watch state", ctx);
+		}
+		restoreSeen(branch, seen);
+		state.main = readMainActivity(branch, state.main);
+		const realAt = state.main.realAt;
+		if (realAt !== undefined) {
+			// A rebranch can omit receipts after its fork point; those wakes have still been spent.
+			if (previous?.main.realAt === realAt) state.main.quietSent = Math.max(state.main.quietSent, previous.main.quietSent);
+			let entries: readonly BranchEntryLike[] | undefined;
+			try {
+				entries = ctx.sessionManager.getEntries?.();
+			} catch {
+				// The selected branch still supplies its own receipts.
+			}
+			for (const entry of entries ?? []) {
+				if (entry.type !== "custom_message" || entry.customType !== CUSTOM_TYPE) continue;
+				const quiet = (entry.details as Partial<NotificationDetails> | undefined)?.watch?.quiet;
+				if (quiet?.realAt === realAt && Number.isInteger(quiet.sent)) {
+					state.main.quietSent = Math.max(state.main.quietSent, Math.min(QUIET_WINDOWS, quiet.sent));
+				}
+			}
+		}
+		let receipt: WatchReceipt | undefined;
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i]!;
+			if (entry.type !== "custom_message" || entry.customType !== CUSTOM_TYPE) continue;
+			const saved = (entry.details as Partial<NotificationDetails> | undefined)?.watch;
+			if (!Array.isArray(saved?.reminders)) continue;
+			receipt = saved;
+			for (const reminder of saved.reminders) {
+				if (typeof reminder?.key === "string" && Number.isFinite(reminder.at) && Number.isInteger(reminder.sends) && reminder.sends > 0) {
+					state.reminders.set(reminder.key, reminder);
+				}
+			}
+			break;
+		}
 		const { config } = await loadConfig(ctx);
 		if (!current(state)) return;
 		state.period = config.reportMinutes * 60_000;
@@ -1144,6 +1356,7 @@ export function createAgentWatch(pi: WatchApi, deps: WatchDeps): void {
 		} catch {
 			reportProblem("could not read the initial registry; monitoring will retry", ctx);
 		}
+		state.report.hookDigest = receipt?.hookDigest;
 		state.timer = ctx.setInterval(() => tick(state), tickIntervalMs(config));
 	};
 
@@ -1151,6 +1364,7 @@ export function createAgentWatch(pi: WatchApi, deps: WatchDeps): void {
 	pi.on("session_switch", arm);
 	pi.on("session_clear", arm);
 	pi.on("session_branch", arm);
+	pi.on("session_tree", arm);
 
 	pi.on("session_shutdown", (_event, ctx) => {
 		if (ctx.agent?.kind !== "main") return;

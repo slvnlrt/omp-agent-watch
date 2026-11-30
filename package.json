@@ -69,7 +69,7 @@
       },
       "reportMinutes": {
         "type": "number",
-        "description": "Minutes between periodic subagent and project checks. Unchanged clear checks do not wake the main agent. 0 disables periodic reports and the hook.",
+        "description": "Minutes between reports and project checks. After real main-session work, send up to 12 quiet cache-warming reports within 10 hours. 0 disables periodic reports and the hook.",
         "default": 50,
         "min": 0,
         "step": 5,

@@ -23,15 +23,17 @@ New alerts are batched into one message to the main agent, sent with `pi.sendMes
 
 ```text
 [agent-watch] 4 subagent alerts:
-- Handover due: `ScanStream1.ScanImpl` (parent `ScanStream1`) is at 312K tokens after an automatic shake (it was 389K before), still above the 280K recovery threshold. Have it commit and write its checkpoint now, then continue with a fresh agent; model anthropic/claude-opus-5-5; shaken 2026-11-27 14:03 UTC+01:00.
-- Summary compaction: `ScanStream1.ScanDocs` (parent `ScanStream1`) was compacted from 371K tokens by a summary (method remote), not by a shake. Its standing rules may be lost: have it re-read its brief and checkpoint, or rotate it; model anthropic/claude-opus-5-5; compacted 2026-11-27 14:05 UTC+01:00.
-- Ceiling: `ScanStream1.ScanOld` (parent `ScanStream1`) is at 431K tokens, above the 420K ceiling; model anthropic/claude-opus-5-5; seen 2026-11-27 14:06 UTC+01:00.
-- Idle: `ConnStream11` (parent `Main`) has made no model request for 52 min (last request 2026-11-27 13:11 UTC+01:00; threshold 50 min) and is still running; context 312K tokens; model anthropic/claude-opus-5-5.
+- Handover due: `ScanStream1.ScanImpl` (parent `ScanStream1`) is at 312K tokens after an automatic shake (it was 389K before), still above the 280K recovery threshold. Have it commit and write its checkpoint now, then continue with a fresh agent; model anthropic/claude-opus-5-5; shaken 2026-11-27 13:03Z.
+- Summary compaction: `ScanStream1.ScanDocs` (parent `ScanStream1`) was compacted from 371K tokens by a summary (method remote), not by a shake. Its standing rules may be lost: have it re-read its brief and checkpoint, or rotate it; model anthropic/claude-opus-5-5; compacted 2026-11-27 13:05Z.
+- Ceiling: `ScanStream1.ScanOld` (parent `ScanStream1`) is at 431K tokens, above the 420K ceiling; model anthropic/claude-opus-5-5; seen 2026-11-27 13:06Z.
+- Idle: `ConnStream11` (parent `Main`) has made no model request for at least 52 min (last own request 2026-11-27 12:11Z; threshold 50 min) and is still running; no verified live work; context 312K tokens; model anthropic/claude-opus-5-5. Check its handover, descendants and owned jobs before waking or retiring it.
 ```
 
 The transcript is the deduplication record: each alert carries its key in the message's `details`, and the watcher restores previously sent keys from the main session branch. There is no separate report-history file.
 
-In a periodic report, a line such as `Build ← Main: Δ3; last 2026-11-30 15:43Z; idle 4m; ctx 152K; open.` means three completed conversational requests in the observed interval. `Δ?` means incomplete coverage, not zero. Each request timestamp is UTC; revival can reset the idle clock without inventing a model request. Unchanged clear checks may be skipped. An actionable hook or current stall is shown at each report interval until it clears; there is still only one immediate idle alert per spell. A known cache-warmer failure while a child or gate is doing real work is a cache warning, not a stall.
+In a periodic report, a line such as `Build ← Main: Δ3; last 2026-11-30 15:43Z; idle 4m; ctx 152K; open.` means three completed conversational requests in the observed interval. `Δ?` means incomplete coverage, not zero. All report and alert times are UTC. A known cache-warmer failure while a child or gate is doing real work is a cache warning, not a stall. Fresh flags are reported promptly; unchanged flags are reminded less often.
+
+**Cost at the default 50-minute cadence:** before periodic reports, zero scheduled wakes. With work changing in every window, 16–24 hours of activity means about 19–29 scheduled deliveries (at most 29 per rolling day); a delivery to a busy Main is not an extra idle wake. During an otherwise quiet 8-hour night after real Main work, about 9–10 one-line wakes can keep a 1 h cache reusable. A nightly status change uses that window's report, not a second wake. After about 12 quiet windows (~10 h at defaults), the watcher stops warming until real work resumes. Its own reports and Main's replies to them cannot renew the allowance. Later days without work or flags cost zero scheduled wakes. The cap trades a possible cold morning wake after a longer absence for a bound on overnight spend; it is not a cache guarantee.
 
 ## Context policy
 
@@ -49,7 +51,7 @@ Every automatic shake of a subagent is appended as one JSON line to `shakes-YYYY
 {"time":"2026-11-28T14:03:11.402Z","agent":"ScanStream1.ScanImpl","parent":"ScanStream1","model":"anthropic/claude-opus-5-5","tokensBefore":351204,"tokensAfter":208977,"freed":142227}
 ```
 
-`time` is when the shake ended, `tokensBefore` and `tokensAfter` are the context figures described above, and `freed` is their difference. An agent that made no further request is logged with `tokensAfter` and `freed` set to `null` and an `unresolved` reason. The first write each UTC day removes daily files outside the last 30 UTC dates. With no writes the files stay in place but do not grow. On upgrade the old `shakes.jsonl` is left untouched; archive or delete it yourself. A write failure does not stop the alerts.
+`time` is when the shake ended, `tokensBefore` and `tokensAfter` are the context figures described above, and `freed` is their difference. An agent that made no further request is logged with `tokensAfter` and `freed` set to `null` and an `unresolved` reason. The first write each UTC day removes daily files outside the last 30 UTC dates. With no writes the files stay in place but do not grow. **One-time upgrade cleanup:** after migrating the last v0.2.0 session, delete `shakes.jsonl` in this directory (`rm -f -- ~/.omp/plugins/data/omp-agent-watch/shakes.jsonl` at the default location). No current consumer needs it; do not delete the dated shards. A write failure does not stop the alerts.
 
 Quick look at the gain:
 
@@ -82,7 +84,7 @@ To turn it off without uninstalling: `omp plugin disable omp-agent-watch` (and `
 | `handoverAfterShakeTokens` | `280000` | A subagent whose context, at its first request after an automatic shake, is still **above** this many tokens raises the *Handover due* alert. Match it to Oh My Pi's recovery band (80% of the compaction threshold: 280K for the 350K worker threshold). `0` disables it. | `OMP_AGENT_WATCH_HANDOVER_AFTER_SHAKE_TOKENS` |
 | `ceilingTokens` | `420000` | Context size, in tokens, **above** which a subagent raises the one-time *Ceiling* alert, whatever way it got there. `0` disables it. | `OMP_AGENT_WATCH_CEILING_TOKENS` |
 | `idleMinutes` | `50` | Minutes without a request that make an open run eligible for an idle warning. A child doing real work is not itself a stall. `0` disables idle alerts. | `OMP_AGENT_WATCH_IDLE_MINUTES` |
-| `reportMinutes` | `50` | Period between report decisions (minutes). Active work or project flags justify a report; a quiet clear interval can stay silent. `0` disables periodic reports and the hook, not immediate alerts. | `OMP_AGENT_WATCH_REPORT_MINUTES` |
+| `reportMinutes` | `50` | Period between report decisions (minutes). Includes bounded one-line warming after real Main work and reminders for outstanding flags. `0` disables periodic reports and the hook, not immediate alerts. | `OMP_AGENT_WATCH_REPORT_MINUTES` |
 | `reportHook` | off | Absolute path to a trusted executable; no shell, arguments or project override. Runs only for the matching `reportHookCwd`. | none (user setting only) |
 | `reportHookCwd` | unset | Absolute working directory of the session in which that executable is authorized. Set together with `reportHook` in the user plugin settings. | none (user setting only) |
 
