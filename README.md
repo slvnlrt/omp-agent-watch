@@ -4,7 +4,7 @@ An [Oh My Pi](https://github.com/can1357/oh-my-pi) (`omp`) plugin that wakes the
 
 - **Handover due:** a subagent whose context is still above `handoverAfterShakeTokens` (default **280K tokens**) after an automatic shake. Shaking keeps the agent's rules but can no longer make room; this is the moment to hand the work over to a fresh agent on your terms.
 - **Summary happened:** a subagent compacted by a summary method (`remote`, `soft`, `handoff`, `snapcompact`). Its standing rules may be lost; it should re-read its brief and checkpoint, or be rotated.
-- **Ceiling:** a subagent, at any depth, whose context is above `ceilingTokens` (default **420K tokens**) by any route, as a backstop.
+- **Ceiling:** a subagent, at any depth, whose context is above its ceiling by any route, as a backstop. The ceiling is the agent type's own compaction threshold (`task.agentCompactionThresholdOverrides` in Oh My Pi, as applied when the agent was spawned); a type without one uses `ceilingTokens` (default **420K tokens**).
 - **Idle or stalled subtree:** a run that has stopped making requests can need attention even when its prompt cache is warm. A live child is a reason to wait only while the subtree shows evidence of useful work. Inspect the checkpoint and any outstanding jobs before reviving or replacing the agent.
 - **Periodic report:** a compact status for each live agent, with its parent, requests since the previous report, latest request time, context and idle duration. An optional local project hook can report work that is ready outside the agent tree, even when there are no live agents.
 
@@ -41,7 +41,7 @@ The plugin is built for this setup: worker agents are shaken automatically at a 
 
 1. **Handover due.** The agent was shaken but is still above `handoverAfterShakeTokens` (280K) at its next request: another shake will not bring it back, and Oh My Pi would next fall through to a summary. Hand the work over now, on your terms (commit, checkpoint with a code map, fresh agent).
 2. **Summary happened.** A summary method (`remote`, `soft`, `handoff` or `snapcompact`) compacted the agent, so its standing rules may be lost. It should re-read its brief and checkpoint, or be rotated.
-3. **Ceiling.** The context is above `ceilingTokens` (420K) by any route (a backstop that does not depend on the compaction events).
+3. **Ceiling.** The context is above the agent's ceiling (its compaction threshold, else `ceilingTokens`, 420K) by any route (a backstop that does not depend on the compaction events).
 
 ## Shake log
 
@@ -82,7 +82,7 @@ To turn it off without uninstalling: `omp plugin disable omp-agent-watch` (and `
 | Setting | Default | Meaning | Environment fallback |
 | --- | --- | --- | --- |
 | `handoverAfterShakeTokens` | `280000` | A subagent whose context, at its first request after an automatic shake, is still **above** this many tokens raises the *Handover due* alert. Match it to Oh My Pi's recovery band (80% of the compaction threshold: 280K for the 350K worker threshold). `0` disables it. | `OMP_AGENT_WATCH_HANDOVER_AFTER_SHAKE_TOKENS` |
-| `ceilingTokens` | `420000` | Context size, in tokens, **above** which a subagent raises the one-time *Ceiling* alert, whatever way it got there. `0` disables it. | `OMP_AGENT_WATCH_CEILING_TOKENS` |
+| `ceilingTokens` | `420000` | Context size, in tokens, **above** which a subagent raises the one-time *Ceiling* alert, whatever way it got there. An agent type with an entry in Oh My Pi's `task.agentCompactionThresholdOverrides` uses that threshold instead. `0` disables the alert for all. | `OMP_AGENT_WATCH_CEILING_TOKENS` |
 | `idleMinutes` | `50` | Minutes without a request that make an open run eligible for an idle warning. A child doing real work is not itself a stall. `0` disables idle alerts. | `OMP_AGENT_WATCH_IDLE_MINUTES` |
 | `reportMinutes` | `50` | Period between report decisions (minutes). Includes bounded one-line warming after real Main work and reminders for outstanding flags. `0` disables periodic reports and the hook, not immediate alerts. | `OMP_AGENT_WATCH_REPORT_MINUTES` |
 | `reportHook` | off | Absolute path to a trusted executable; no shell, arguments or project override. Runs only for the matching `reportHookCwd`. | none (user setting only) |

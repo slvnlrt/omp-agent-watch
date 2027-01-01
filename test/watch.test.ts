@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import { setImmediate as nextMacrotask } from "node:timers/promises";
 import type { LaunchUnitLike } from "../src/launch-services.ts";
@@ -177,6 +180,36 @@ describe("evaluate", () => {
 		assert.deepEqual(alerts.map(a => `${a.kind}:${a.agent.id}`), ["ceiling:Big"]);
 		assert.match(formatAlerts(alerts, config), /- Ceiling: `Big` \(parent `Main`\) is at 430K tokens, above the 420K ceiling; model anthropic\/claude-opus-5-5;/);
 		assert.deepEqual(evaluate(snaps, T0 + MIN, config, new Set(alerts.map(a => a.key))), []);
+	});
+
+	it("uses each agent type's recorded compaction threshold, and the default only for a type without one", t => {
+		const dir = mkdtempSync(join(tmpdir(), "agent-watch-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const tokens = (thresholdTokens: number) => ({ thresholdPercent: -1, thresholdTokens });
+		const spawned = (id: string, agent: string, context: number, compactionThreshold?: { thresholdPercent: number; thresholdTokens: number }) => {
+			const sessionFile = join(dir, `${id}.jsonl`);
+			// A system prompt longer than one read, as in real transcripts.
+			const entries = [{ type: "session", version: 3 }, { type: "session_init", systemPrompt: "é".repeat(100_000), agent, compactionThreshold }];
+			writeFileSync(sessionFile, entries.map(entry => JSON.stringify(entry) + "\n").join(""));
+			const built = ref(id, [assistant(T0 - MIN, context)], { sessionFile });
+			Object.assign(built.session!, { model: { contextWindow: 1_000_000 } });
+			return built;
+		};
+		const snaps = collectSnapshots(registryOf([
+			spawned("DecisionsUnder", "argos-decisions", 650_000, tokens(700_000)),
+			spawned("DecisionsOver", "argos-decisions", 710_000, tokens(700_000)),
+			spawned("Worker", "opus-worker", 360_000, tokens(350_000)),
+			spawned("Share", "sonnet", 510_000, { thresholdPercent: 50, thresholdTokens: -1 }),
+			spawned("UnknownUnder", "mystery", 410_000),
+			spawned("UnknownOver", "mystery", 430_000),
+		]));
+		const alerts = evaluate(snaps, T0, config, new Set());
+		assert.deepEqual(alerts.map(a => a.agent.id), ["DecisionsOver", "Worker", "Share", "UnknownOver"]);
+		const text = formatAlerts(alerts, config);
+		assert.match(text, /`DecisionsOver` \(parent `Main`\) is at 710K tokens, above the 700K ceiling \(argos-decisions compaction threshold\)/);
+		assert.match(text, /`Share` \(parent `Main`\) is at 510K tokens, above the 500K ceiling/);
+		assert.match(text, /`UnknownOver` \(parent `Main`\) is at 430K tokens, above the 420K ceiling;/);
+		assert.deepEqual(evaluate(snaps, T0, { ...config, ceilingTokens: 0 }, new Set()), []);
 	});
 
 	it("alerts handover due when a shake leaves the context above the threshold", () => {

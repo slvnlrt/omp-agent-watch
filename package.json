@@ -53,7 +53,7 @@
       },
       "ceilingTokens": {
         "type": "number",
-        "description": "Notify the main agent once per subagent when its context is above this many tokens, by any route (backstop). 0 disables.",
+        "description": "Notify the main agent once per subagent when its context is above this many tokens, by any route (backstop). An agent type with a task.agentCompactionThresholdOverrides entry uses that threshold instead. 0 disables.",
         "default": 420000,
         "min": 0,
         "step": 10000,
