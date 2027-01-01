@@ -1,7 +1,8 @@
 /**
  * omp-agent-watch core: tells the main agent when a subagent needs attention.
  *
- * - Handover due: a subagent is still above `handoverAfterShakeTokens` right after an automatic shake.
+ * - Handover due: a subagent is still above 80% of its own compaction threshold (else `handoverAfterShakeTokens`)
+ *   right after an automatic shake.
  * - Summary happened: a subagent was compacted by a summary method (its standing rules may be lost).
  * - Ceiling: a subagent's context is above its own compaction threshold (`task.agentCompactionThresholdOverrides`
  *   for its agent type), else `ceilingTokens`, by any route (backstop).
@@ -312,7 +313,7 @@ export interface AgentSnapshot extends AgentIdentity {
 	contextTokens?: number;
 	contextAt?: number;
 	/** This agent's own compaction threshold, which replaces `ceilingTokens` for it; unset when its type has none. */
-	ownCeiling?: { tokens: number; agentType: string };
+	ownThreshold?: OwnThreshold;
 	model?: string;
 	pendingWake?: boolean;
 	jobCoverageUnknown?: boolean;
@@ -354,14 +355,19 @@ function stoppedReason(status: { state?: string; reason?: string }): string | un
 	return PROTECTIVE_STOP_REASONS[reason] === true ? undefined : reason;
 }
 
+export interface OwnThreshold {
+	tokens: number;
+	agentType: string;
+}
+
 /** What Oh My Pi recorded at spawn: the agent type and its `task.agentCompactionThresholdOverrides` entry, if any. */
-interface SpawnThreshold {
+interface SpawnInit {
 	agent?: string;
 	compactionThreshold?: { thresholdTokens?: number; thresholdPercent?: number };
 }
 
 /** The transcript's `session_init` entry, written before the first request. Reads no further than it. */
-function readSessionInit(path: string): SpawnThreshold | undefined {
+function readSessionInit(path: string): SpawnInit | undefined {
 	let fd: number | undefined;
 	try {
 		fd = openSync(path, "r");
@@ -372,7 +378,7 @@ function readSessionInit(path: string): SpawnThreshold | undefined {
 			const lines = (rest + decoder.write(chunk.subarray(0, size))).split("\n");
 			rest = lines.pop() ?? "";
 			const line = lines.find(l => l.startsWith('{"type":"session_init"'));
-			if (line) return JSON.parse(line) as SpawnThreshold;
+			if (line) return JSON.parse(line) as SpawnInit;
 		}
 		return undefined;
 	} catch {
@@ -384,16 +390,16 @@ function readSessionInit(path: string): SpawnThreshold | undefined {
 }
 
 /** One transcript read per live session: the record is fixed at spawn and Oh My Pi re-applies it on revival. */
-const spawnThresholds = new WeakMap<SessionLike, SpawnThreshold>();
+const spawnInits = new WeakMap<SessionLike, SpawnInit>();
 
-function ownCeilingOf(session: SessionLike, sessionFile: string | null): AgentSnapshot["ownCeiling"] {
-	let init = spawnThresholds.get(session);
+function ownThresholdOf(session: SessionLike, sessionFile: string | null): OwnThreshold | undefined {
+	let init = spawnInits.get(session);
 	if (!init) {
 		init = sessionFile ? readSessionInit(sessionFile) : undefined;
 		if (!init) return undefined;
 		// Keep the two fields only: the entry also carries the whole system prompt.
 		init = { agent: init.agent, compactionThreshold: init.compactionThreshold };
-		spawnThresholds.set(session, init);
+		spawnInits.set(session, init);
 	}
 	const { agent: agentType, compactionThreshold: threshold } = init;
 	if (!agentType || !threshold) return undefined;
@@ -429,7 +435,7 @@ export function snapshotOf(ref: AgentRefLike, running: boolean): AgentSnapshot |
 		lastActivityAt: Math.max(lastRequestAt ?? 0, session.runStartedAt ?? 0, ref.createdAt),
 		contextTokens: context?.tokens,
 		contextAt: context?.at,
-		ownCeiling: ownCeilingOf(session, ref.sessionFile),
+		ownThreshold: ownThresholdOf(session, ref.sessionFile),
 		model: modelOf(session),
 		pendingWake,
 		warmingStopped: status ? stoppedReason(status) : undefined,
@@ -602,6 +608,7 @@ export function classifyCompaction(event: unknown): CompactionOutcome | undefine
 /** One automatic shake of one subagent, with its context before and after (after = its next model request). */
 export interface ShakeRecord extends AgentIdentity {
 	model?: string;
+	ownThreshold?: OwnThreshold;
 	/** Wall clock of the shake event. */
 	at: number;
 	tokensBefore?: number;
@@ -664,6 +671,13 @@ export interface CompactionEvents {
 	summaries: readonly SummaryRecord[];
 }
 
+/** Oh My Pi's recovery band: an agent a shake leaves above this share of its threshold has no room left. */
+const RECOVERY_SHARE = 0.8;
+
+function handoverLimit(shake: ShakeRecord, config: WatchConfig): number {
+	return shake.ownThreshold ? Math.floor(shake.ownThreshold.tokens * RECOVERY_SHARE) : config.handoverAfterShakeTokens;
+}
+
 export function evaluate(
 	snapshots: readonly AgentSnapshot[],
 	now: number,
@@ -674,7 +688,7 @@ export function evaluate(
 ): Alert[] {
 	const alerts: Alert[] = [];
 	for (const shake of events.shakes) {
-		if (config.handoverAfterShakeTokens <= 0 || shake.tokensAfter === undefined || shake.tokensAfter <= config.handoverAfterShakeTokens) continue;
+		if (config.handoverAfterShakeTokens <= 0 || shake.tokensAfter === undefined || shake.tokensAfter <= handoverLimit(shake, config)) continue;
 		const key = `handover|${shake.key}|${shake.at}`;
 		if (!seen.has(key)) alerts.push({ kind: "handover", key, agent: shake, at: now, shake });
 	}
@@ -683,7 +697,7 @@ export function evaluate(
 		if (!seen.has(key)) alerts.push({ kind: "summary", key, agent: summary, at: now, summary });
 	}
 	for (const agent of snapshots) {
-		if (config.ceilingTokens > 0 && agent.contextTokens !== undefined && agent.contextTokens > (agent.ownCeiling?.tokens ?? config.ceilingTokens)) {
+		if (config.ceilingTokens > 0 && agent.contextTokens !== undefined && agent.contextTokens > (agent.ownThreshold?.tokens ?? config.ceilingTokens)) {
 			const key = `ceiling|${agent.key}`;
 			if (!seen.has(key)) alerts.push({ kind: "ceiling", key, agent, at: now });
 		}
@@ -726,7 +740,7 @@ export function formatAlerts(alerts: readonly Alert[], config: WatchConfig): str
 			case "handover": {
 				const { tokensBefore, tokensAfter } = alert.shake;
 				const was = tokensBefore === undefined ? "" : ` (it was ${formatTokens(tokensBefore)} before)`;
-				return `- Handover due: ${who} is at ${formatTokens(tokensAfter ?? 0)} tokens after an automatic shake${was}, still above the ${formatTokens(config.handoverAfterShakeTokens)} recovery threshold. Have it commit and write its checkpoint now, then continue with a fresh agent; model ${model}; shaken ${formatTime(alert.shake.at)}.`;
+				return `- Handover due: ${who} is at ${formatTokens(tokensAfter ?? 0)} tokens after an automatic shake${was}, still above the ${formatTokens(handoverLimit(alert.shake, config))} recovery threshold${alert.shake.ownThreshold ? ` (${RECOVERY_SHARE * 100}% of the ${alert.shake.ownThreshold.agentType} compaction threshold)` : ""}. Have it commit and write its checkpoint now, then continue with a fresh agent; model ${model}; shaken ${formatTime(alert.shake.at)}.`;
 			}
 			case "summary": {
 				const was = alert.summary.tokensBefore === undefined ? "" : ` from ${formatTokens(alert.summary.tokensBefore)} tokens`;
@@ -734,7 +748,7 @@ export function formatAlerts(alerts: readonly Alert[], config: WatchConfig): str
 			}
 			case "ceiling": {
 				const ctx = alert.agent.contextTokens === undefined ? "unknown" : `${formatTokens(alert.agent.contextTokens)} tokens`;
-				const own = alert.agent.ownCeiling;
+				const own = alert.agent.ownThreshold;
 				const ceiling = own ? `${formatTokens(own.tokens)} ceiling (${own.agentType} compaction threshold)` : `${formatTokens(config.ceilingTokens)} ceiling`;
 				return `- Ceiling: ${who} is at ${ctx}, above the ${ceiling}; model ${model}; seen ${formatTime(alert.at)}.`;
 			}
@@ -961,6 +975,7 @@ interface WatchSample {
 
 interface Subscription extends AgentIdentity {
 	session: SessionLike;
+	sessionFile: string | null;
 	off?: () => void;
 	/** Counts conversational assistant completion events, not cache warm or compaction requests. */
 	requests: number;
@@ -1052,6 +1067,7 @@ export function createAgentWatch(pi: WatchApi, deps: WatchDeps): void {
 				pendingShakes.set(identity.key, {
 					...identity,
 					model: modelOf(session),
+					ownThreshold: ownThresholdOf(session, subscription.sessionFile),
 					at,
 					tokensBefore: before?.tokens,
 					bound: before?.at ?? at,
@@ -1074,7 +1090,7 @@ export function createAgentWatch(pi: WatchApi, deps: WatchDeps): void {
 			const current = subscriptions.get(identity.key);
 			if (current?.session === ref.session) continue;
 			current?.off?.();
-			const subscription: Subscription = { ...identity, session: ref.session, requests: 0, countedSince: at };
+			const subscription: Subscription = { ...identity, session: ref.session, sessionFile: ref.sessionFile, requests: 0, countedSince: at };
 			try {
 				if (ref.session.subscribe) {
 					const messages = messagesOf(ref.session);
@@ -1442,7 +1458,7 @@ export function createAgentWatch(pi: WatchApi, deps: WatchDeps): void {
 			const limit = (tokens: number) => (tokens > 0 ? formatTokens(tokens) : "off");
 			ctx.ui?.notify(
 				[
-					`agent-watch: handover after shake above ${limit(config.handoverAfterShakeTokens)} (${sources.handoverAfterShakeTokens}), ceiling ${limit(config.ceilingTokens)} (${sources.ceilingTokens}; an agent type with a compaction threshold override uses that instead), idle threshold ${config.idleMinutes > 0 ? `${config.idleMinutes} min` : "off"} (${sources.idleMinutes}), check every ${tickIntervalMs(config) / 1000} s.`,
+					`agent-watch: handover after shake above ${limit(config.handoverAfterShakeTokens)} (${sources.handoverAfterShakeTokens}), ceiling ${limit(config.ceilingTokens)} (${sources.ceilingTokens}; an agent type with a compaction threshold override uses that, and 80% of it after a shake), idle threshold ${config.idleMinutes > 0 ? `${config.idleMinutes} min` : "off"} (${sources.idleMinutes}), check every ${tickIntervalMs(config) / 1000} s.`,
 					`Periodic report ${config.reportMinutes > 0 ? `every ${config.reportMinutes} min` : "off"} (${sources.reportMinutes}); project executables require a user-authorized path and cwd.`,
 					`${snapshots.length} live subagent session(s), ${running} running; ${[...subscriptions.values()].filter(s => s.off).length} event subscription(s); ${pendingShakes.size} shake(s) awaiting their next request; ${loggedShakes} shake(s) logged by this process${deps.shakeLogPath ? ` to ${deps.shakeLogPath}` : ""}.`,
 					`${sent} alert(s) sent by this process; ${seen.size} alert key(s) known.`,

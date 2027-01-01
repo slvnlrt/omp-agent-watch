@@ -45,7 +45,7 @@
     "settings": {
       "handoverAfterShakeTokens": {
         "type": "number",
-        "description": "Notify the main agent when a subagent's context (input + cache read + cache write of its next request) is still above this many tokens after an automatic shake. 0 disables.",
+        "description": "Notify the main agent when a subagent's context (input + cache read + cache write of its next request) is still above this many tokens after an automatic shake. An agent type with a task.agentCompactionThresholdOverrides entry uses 80% of that threshold instead. 0 disables.",
         "default": 280000,
         "min": 0,
         "step": 10000,
