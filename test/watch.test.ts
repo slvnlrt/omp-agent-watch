@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { describe, it } from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it, type TestContext } from "node:test";
 import { setImmediate as nextMacrotask } from "node:timers/promises";
 import type { LaunchUnitLike } from "../src/launch-services.ts";
 import type { HookResult } from "../src/report-hook.ts";
@@ -83,6 +86,19 @@ function ref(id: string, messages: MessageLike[], extra: RefExtra = {}): AgentRe
 function registryOf(refs: AgentRefLike[]): RegistryLike {
 	return { list: () => refs, isRunning: r => r.status === "running" && r.session?.runStartedAt !== undefined };
 }
+
+/** A transcript as Oh My Pi writes it at spawn, removed after the test. */
+function transcript(t: TestContext, agent: string, compactionThreshold?: { thresholdPercent: number; thresholdTokens: number }): string {
+	const dir = mkdtempSync(join(tmpdir(), "agent-watch-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const sessionFile = join(dir, "agent.jsonl");
+	// A system prompt longer than one read, as in real transcripts.
+	const entries = [{ type: "session", version: 3 }, { type: "session_init", systemPrompt: "é".repeat(100_000), agent, compactionThreshold }];
+	writeFileSync(sessionFile, entries.map(entry => JSON.stringify(entry) + "\n").join(""));
+	return sessionFile;
+}
+
+const fixedThreshold = (thresholdTokens: number) => ({ thresholdPercent: -1, thresholdTokens });
 
 describe("resolveConfig", () => {
 	it("uses defaults when nothing is set", () => {
@@ -177,6 +193,29 @@ describe("evaluate", () => {
 		assert.deepEqual(alerts.map(a => `${a.kind}:${a.agent.id}`), ["ceiling:Big"]);
 		assert.match(formatAlerts(alerts, config), /- Ceiling: `Big` \(parent `Main`\) is at 430K tokens, above the 420K ceiling; model anthropic\/claude-opus-5-5;/);
 		assert.deepEqual(evaluate(snaps, T0 + MIN, config, new Set(alerts.map(a => a.key))), []);
+	});
+
+	it("uses each agent type's recorded compaction threshold, and the default only for a type without one", t => {
+		const spawned = (id: string, agent: string, context: number, compactionThreshold?: { thresholdPercent: number; thresholdTokens: number }) => {
+			const built = ref(id, [assistant(T0 - MIN, context)], { sessionFile: transcript(t, agent, compactionThreshold) });
+			Object.assign(built.session!, { model: { contextWindow: 1_000_000 } });
+			return built;
+		};
+		const snaps = collectSnapshots(registryOf([
+			spawned("DecisionsUnder", "argos-decisions", 650_000, fixedThreshold(700_000)),
+			spawned("DecisionsOver", "argos-decisions", 710_000, fixedThreshold(700_000)),
+			spawned("Worker", "opus-worker", 360_000, fixedThreshold(350_000)),
+			spawned("Share", "sonnet", 510_000, { thresholdPercent: 50, thresholdTokens: -1 }),
+			spawned("UnknownUnder", "mystery", 410_000),
+			spawned("UnknownOver", "mystery", 430_000),
+		]));
+		const alerts = evaluate(snaps, T0, config, new Set());
+		assert.deepEqual(alerts.map(a => a.agent.id), ["DecisionsOver", "Worker", "Share", "UnknownOver"]);
+		const text = formatAlerts(alerts, config);
+		assert.match(text, /`DecisionsOver` \(parent `Main`\) is at 710K tokens, above the 700K ceiling \(argos-decisions compaction threshold\)/);
+		assert.match(text, /`Share` \(parent `Main`\) is at 510K tokens, above the 500K ceiling/);
+		assert.match(text, /`UnknownOver` \(parent `Main`\) is at 430K tokens, above the 420K ceiling;/);
+		assert.deepEqual(evaluate(snaps, T0, { ...config, ceilingTokens: 0 }, new Set()), []);
 	});
 
 	it("alerts handover due when a shake leaves the context above the threshold", () => {
@@ -1015,6 +1054,26 @@ describe("createAgentWatch", () => {
 		assert.equal(h.logged[0].tokensBefore, 360_000);
 		assert.equal(h.logged[0].tokensAfter, 150_000);
 		assert.equal(h.logged[0].freed, 210_000);
+	});
+
+	it("handover due: an agent type with its own threshold alerts above 80% of it, not above 280K", async t => {
+		const messages = [assistant(T0 - 5 * MIN, 690_000)];
+		const listeners: Listeners = [];
+		const sessionFile = transcript(t, "argos-decisions", fixedThreshold(700_000));
+		const h = harness([ref("S.W", messages, { listeners, sessionFile })], compactionOnly);
+		await h.start();
+		await h.tick();
+		emit(listeners, shakeEnd);
+		messages.push(assistant(T0 + MIN, 560_000));
+		h.advance(2 * MIN);
+		await h.tick();
+		assert.equal(h.sent.length, 0);
+		emit(listeners, shakeEnd);
+		messages.push(assistant(T0 + 3 * MIN, 570_000));
+		h.advance(2 * MIN);
+		await h.tick();
+		assert.equal(h.sent.length, 1);
+		assert.match(h.sent[0].message.content, /is at 570K tokens after .*still above the 560K recovery threshold \(80% of the argos-decisions compaction threshold\)\./);
 	});
 
 	it("summary happened: a committed summary compaction alerts once, with its method", async () => {
